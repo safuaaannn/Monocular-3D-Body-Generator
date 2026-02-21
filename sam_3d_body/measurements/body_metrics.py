@@ -38,8 +38,11 @@ MEASUREMENT_META: Dict[str, MeasurementMeta] = {
     "upper_arm_girth": MeasurementMeta("upper_arm_girth", "cm", True, "girth"),
     "wrist_girth": MeasurementMeta("wrist_girth", "cm", True, "girth"),
     "shoulder_width": MeasurementMeta("shoulder_width", "cm", True, "width"),
+    "shoulder_breadth_exact": MeasurementMeta("shoulder_breadth_exact", "cm", True, "width"),
     "back_width": MeasurementMeta("back_width", "cm", True, "width"),
     "chest_width": MeasurementMeta("chest_width", "cm", True, "width"),
+    "chest_girth": MeasurementMeta("chest_girth", "cm", True, "girth"),
+    "shoulder_girth": MeasurementMeta("shoulder_girth", "cm", True, "girth"),
     "arm_length": MeasurementMeta("arm_length", "cm", True, "special"),
     "total_crotch_length": MeasurementMeta("total_crotch_length", "cm", True, "special"),
     "shoulder_slope": MeasurementMeta("shoulder_slope", "deg", False, "angle"),
@@ -148,16 +151,28 @@ def _ellipse_perimeter(a: float, b: float) -> float:
     return math.pi * (a + b) * (1 + (3 * h) / (10 + math.sqrt(4 - 3 * h)))
 
 
-def _section_points(vertices: np.ndarray, target_y: float, thickness: float) -> np.ndarray:
+def _section_points(
+    vertices: np.ndarray,
+    target_y: float,
+    thickness: float,
+    x_bounds: Optional[Tuple[float, float]] = None,
+) -> np.ndarray:
     mask = np.abs(vertices[:, 1] - target_y) <= thickness
+    if x_bounds is not None:
+        mask &= (vertices[:, 0] >= x_bounds[0]) & (vertices[:, 0] <= x_bounds[1])
     return vertices[mask]
 
 
-def _section_circumference(vertices: np.ndarray, target_y: float, base_thickness: float = 0.015) -> Optional[float]:
+def _section_circumference(
+    vertices: np.ndarray,
+    target_y: float,
+    base_thickness: float = 0.015,
+    x_bounds: Optional[Tuple[float, float]] = None,
+) -> Optional[float]:
     """Approximate circumference of a horizontal body slice."""
     thickness = base_thickness
     for _ in range(3):
-        slice_vertices = _section_points(vertices, target_y, thickness)
+        slice_vertices = _section_points(vertices, target_y, thickness, x_bounds)
         if slice_vertices.shape[0] >= 12:
             # Use XZ projection
             girth = _perimeter_from_points(slice_vertices[:, [0, 2]])
@@ -166,7 +181,7 @@ def _section_circumference(vertices: np.ndarray, target_y: float, base_thickness
         thickness *= 1.5
 
     # Fallback to ellipse approximation with bounding box
-    slice_vertices = _section_points(vertices, target_y, thickness)
+    slice_vertices = _section_points(vertices, target_y, thickness, x_bounds)
     if slice_vertices.shape[0] < 4:
         return None
     width = float(slice_vertices[:, 0].max() - slice_vertices[:, 0].min())
@@ -178,14 +193,141 @@ def _section_circumference(vertices: np.ndarray, target_y: float, base_thickness
     return _ellipse_perimeter(a, b)
 
 
-def _scan_min_circumference(vertices: np.ndarray, start_y: float, end_y: float, steps: int = 25) -> Optional[Tuple[float, float]]:
+def _arm_center_at_y(
+    shoulder: np.ndarray,
+    elbow: np.ndarray,
+    target_y: float,
+) -> Optional[np.ndarray]:
+    """Interpolate along the arm bone (shoulder→elbow) to find the arm
+    center XZ position at height target_y. Returns None if target_y is
+    outside the shoulder–elbow segment."""
+    dy = elbow[1] - shoulder[1]
+    if abs(dy) < 1e-6:
+        return None
+    t = (target_y - shoulder[1]) / dy
+    if not (0.0 <= t <= 1.0):
+        return None
+    return shoulder + t * (elbow - shoulder)
+
+
+def _torso_girth(
+    vertices: np.ndarray,
+    target_y: float,
+    base_thickness: float = 0.015,
+    x_bounds: Optional[Tuple[float, float]] = None,
+    arm_exclusion_centers: Optional[List[np.ndarray]] = None,
+    arm_radius: float = 0.12,
+) -> Optional[float]:
+    """Circumference of a horizontal torso slice with per-arm exclusion.
+    Vertices within arm_radius of any arm_exclusion_center (in XZ) are
+    removed before computing the convex-hull perimeter."""
+    thickness = base_thickness
+    for _ in range(3):
+        pts = _section_points(vertices, target_y, thickness, x_bounds)
+        if pts.shape[0] >= 12:
+            # Apply per-arm exclusion
+            if arm_exclusion_centers:
+                xz = pts[:, [0, 2]]
+                keep = np.ones(len(pts), dtype=bool)
+                for center in arm_exclusion_centers:
+                    if center is not None:
+                        d = np.linalg.norm(xz - center[[0, 2]], axis=1)
+                        keep &= d > arm_radius
+                pts = pts[keep]
+            if pts.shape[0] >= 8:
+                girth = _perimeter_from_points(pts[:, [0, 2]])
+                if girth:
+                    return girth
+        thickness *= 1.5
+
+    # Fallback: ellipse from bounding box of full slice (no arm exclusion)
+    pts = _section_points(vertices, target_y, thickness, x_bounds)
+    if pts.shape[0] < 4:
+        return None
+    width = float(pts[:, 0].max() - pts[:, 0].min())
+    depth = float(pts[:, 2].max() - pts[:, 2].min())
+    a = max(width, depth) / 2
+    b = min(width, depth) / 2
+    if a <= 0 or b <= 0:
+        return None
+    return _ellipse_perimeter(a, b)
+
+
+def _tilted_plane_circumference(
+    vertices: np.ndarray,
+    plane_points: List[np.ndarray],
+    base_thickness: float = 0.025,
+) -> Optional[float]:
+    """Circumference via a tilted plane.
+    plane_points must be [left_shoulder, right_shoulder, left_axilla, right_axilla]
+    """
+    valid = [p for p in plane_points if p is not None]
+    if len(valid) < 4:
+        return None
+
+    # Points are expected in order: LS, RS, LA, RA
+    ls, rs, la, ra = valid[0], valid[1], valid[2], valid[3]
+
+    # Center of the plane
+    centroid = (ls + rs + la + ra) / 4.0
+
+    # Explicitly construct the plane vectors to avoid vertical slice issue
+    # u_vec: left to right
+    u_vec = rs - ls
+    
+    # v_vec: from shoulders down to armpits
+    shoulder_center = (ls + rs) / 2.0
+    axilla_center = (la + ra) / 2.0
+    v_vec = axilla_center - shoulder_center
+
+    # The normal of the tilted plane
+    normal = np.cross(u_vec, v_vec)
+    normal = normal / (np.linalg.norm(normal) + 1e-12)
+
+    # Ensure normal points generally "up" (+Y)
+    if normal[1] < 0:
+        normal = -normal
+
+    # Build local 2D axes on the plane (u_vec is horizontal-ish)
+    u_axis = u_vec / (np.linalg.norm(u_vec) + 1e-12)
+    v_axis = np.cross(normal, u_axis)
+    v_axis = v_axis / (np.linalg.norm(v_axis) + 1e-12)
+
+    # --- Select vertices near the plane ---
+    thickness = base_thickness
+    for _ in range(3):
+        signed_dist = (vertices - centroid) @ normal
+        mask = np.abs(signed_dist) <= thickness
+        selected = vertices[mask]
+        if selected.shape[0] >= 12:
+            # Project to 2D
+            relative = selected - centroid
+            coords_2d = np.column_stack([
+                relative @ u_axis,
+                relative @ v_axis,
+            ])
+            girth = _perimeter_from_points(coords_2d)
+            if girth is not None:
+                return girth
+        thickness *= 1.5
+
+    return None
+
+
+def _scan_min_circumference(
+    vertices: np.ndarray,
+    start_y: float,
+    end_y: float,
+    steps: int = 25,
+    x_bounds: Optional[Tuple[float, float]] = None,
+) -> Optional[Tuple[float, float]]:
     if steps <= 0:
         return None
     y0, y1 = (start_y, end_y) if start_y <= end_y else (end_y, start_y)
     ys = np.linspace(y0, y1, steps)
     best: Optional[Tuple[float, float]] = None
     for y in ys:
-        girth = _section_circumference(vertices, float(y))
+        girth = _section_circumference(vertices, float(y), x_bounds=x_bounds)
         if girth is None:
             continue
         if best is None or girth < best[1]:
@@ -326,6 +468,16 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
     bust_level_y = torso_upper_y - 0.22 * torso_span
     underbust_level_y = bust_level_y - 0.05 * torso_span
 
+    # Compute torso X-bounds to exclude arm vertices from torso girths
+    torso_x_bounds: Optional[Tuple[float, float]] = None
+    _x_ref_left = _coalesce_points(left_acromion, left_shoulder)
+    _x_ref_right = _coalesce_points(right_acromion, right_shoulder)
+    if _x_ref_left is not None and _x_ref_right is not None:
+        _x_min = float(min(_x_ref_left[0], _x_ref_right[0]))
+        _x_max = float(max(_x_ref_left[0], _x_ref_right[0]))
+        _x_pad = (_x_max - _x_min) * 0.05
+        torso_x_bounds = (_x_min - _x_pad, _x_max + _x_pad)
+
     knee_center = _average_points([left_knee, right_knee])
     if knee_center is not None:
         knee_level_y = float(knee_center[1])
@@ -338,7 +490,27 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
     else:
         ankle_level_y = ground_y + actual_height_m * 0.05
 
-    waist_scan = _scan_min_circumference(vertices, hip_level_y + 0.03, torso_upper_y - 0.05, 30)
+    # Per-arm exclusion centers: interpolate arm bone at scan height range midpoint
+    _arm_scan_mid_y = (hip_level_y + 0.03 + torso_upper_y - 0.05) / 2.0
+    _left_arm_excl_mid  = _arm_center_at_y(left_shoulder,  left_elbow,  _arm_scan_mid_y)  if left_shoulder  is not None and left_elbow  is not None else None
+    _right_arm_excl_mid = _arm_center_at_y(right_shoulder, right_elbow, _arm_scan_mid_y) if right_shoulder is not None and right_elbow is not None else None
+    _arm_excl_centers_torso = [c for c in [_left_arm_excl_mid, _right_arm_excl_mid] if c is not None]
+
+    def _torso_circ(y: float, thickness: float = 0.015) -> Optional[float]:
+        """Convenience: torso circumference at y with arm exclusion."""
+        # Recompute per-arm exclusion center at exact y
+        lc = _arm_center_at_y(left_shoulder,  left_elbow,  y) if left_shoulder  is not None and left_elbow  is not None else None
+        rc = _arm_center_at_y(right_shoulder, right_elbow, y) if right_shoulder is not None and right_elbow is not None else None
+        centers = [c for c in [lc, rc] if c is not None]
+        return _torso_girth(vertices, y, thickness, x_bounds=torso_x_bounds, arm_exclusion_centers=centers)
+
+    # Waist scan using arm-exclusion circumference
+    _ys = np.linspace(hip_level_y + 0.03, torso_upper_y - 0.05, 30)
+    waist_scan: Optional[Tuple[float, float]] = None
+    for _y in _ys:
+        _g = _torso_circ(float(_y), 0.015)
+        if _g is not None and (waist_scan is None or _g < waist_scan[1]):
+            waist_scan = (float(_y), float(_g))
     waist_level_y = float(waist_scan[0]) if waist_scan else float(hip_level_y + 0.15 * torso_span)
 
     thigh_level_y = hip_level_y - 0.25 * (hip_level_y - knee_level_y)
@@ -348,9 +520,11 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
     inside_leg = (crotch_point[1] - ground_y) if crotch_point is not None else hip_level_y - ground_y
 
     torso_center_x = hip_center[0] if hip_center is not None else 0.0
-    axilla_level_y = hip_level_y + 0.7 * (torso_upper_y - hip_level_y)
+    axilla_level_y     = hip_level_y + 0.70 * (torso_upper_y - hip_level_y)  # armpit — chest_width
+    chest_girth_level_y = hip_level_y + 0.74 * (torso_upper_y - hip_level_y)  # nipple line — chest_girth
     left_axilla_front, left_axilla_back = _axilla_points(vertices, axilla_level_y, torso_center_x, "left")
     right_axilla_front, right_axilla_back = _axilla_points(vertices, axilla_level_y, torso_center_x, "right")
+
 
     waist_front, waist_back = _waist_front_back(vertices, waist_level_y)
 
@@ -396,12 +570,7 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
 
     shoulder_width = None
     if left_acromion is not None and right_acromion is not None:
-        if neck_point is not None:
-            shoulder_width = float(
-                np.linalg.norm(left_acromion - neck_point) + np.linalg.norm(neck_point - right_acromion)
-            )
-        else:
-            shoulder_width = float(np.linalg.norm(left_acromion - right_acromion))
+        shoulder_width = float(np.linalg.norm(left_acromion - right_acromion))
 
     back_width = None
     if left_axilla_back is not None and right_axilla_back is not None:
@@ -409,9 +578,43 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
     elif left_shoulder is not None and right_shoulder is not None:
         back_width = float(np.linalg.norm(left_shoulder[[0]] - right_shoulder[[0]]))
 
+    # --- USER REQUESTED EXACT LOGIC IMPLEMENTATION ---
+    def _get_dist(verts: np.ndarray) -> float:
+        '''
+        The Euclidean distance between vertices.
+        The distance is found as the sum of each pair i 
+        of 3D vertices (i,0,:) and (i,1,:) 
+        :param verts: np.ndarray (N,2,3) - vertices used 
+                        to find distances
+        
+        Returns:
+        :param dist: float, sumed distances between vertices
+        '''
+        verts_distances = np.linalg.norm(verts[:, 1] - verts[:, 0],axis=1)
+        distance = np.sum(verts_distances)
+        distance_cm = distance * 100 # convert to cm
+        return distance_cm
+
+    shoulder_breadth_exact = None
+    if right_acromion is not None and left_acromion is not None:
+        # Create (1, 2, 3) array: 1 pair, 2 points (Right Acromion, Left Acromion), 3 coordinates
+        verts_array = np.array([[right_acromion, left_acromion]])
+        
+        # Call the user's exact function
+        shoulder_breadth_cm = _get_dist(verts_array)
+        
+        # Print the output to the console so the user can see it!
+        print(f"\n[USER DEFINED LOGIC] Shoulder Breadth (Right to Left Acromion): {shoulder_breadth_cm:.2f} cm", flush=True)
+        
+        # We store it in raw_measurements as meters so the pipeline doesn't break
+        # (Since the pipeline scales everything by 100 later, we divide by 100 here)
+        shoulder_breadth_exact = shoulder_breadth_cm / 100.0
+
     chest_width = None
     if left_axilla_front is not None and right_axilla_front is not None:
         chest_width = float(np.linalg.norm(left_axilla_front[[0, 2]] - right_axilla_front[[0, 2]]))
+
+    # chest_girth is now computed inline in raw_measurements via _torso_circ (per-arm exclusion applied)
 
     total_crotch_length = None
     if waist_front is not None and waist_back is not None and crotch_point is not None:
@@ -438,10 +641,10 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
         "knee_height": knee_level_y - ground_y,
         "head_girth": _section_circumference(vertices, head_girth_level, 0.01),
         "neck_girth": _section_circumference(vertices, neck_level_y, 0.01),
-        "bust_girth": _section_circumference(vertices, bust_level_y, 0.02),
-        "underbust_girth": _section_circumference(vertices, underbust_level_y, 0.02),
-        "waist_girth": waist_scan[1] if waist_scan else _section_circumference(vertices, waist_level_y, 0.02),
-        "hip_girth": _section_circumference(vertices, hip_level_y, 0.025),
+        "bust_girth": _torso_circ(bust_level_y, 0.02),
+        "underbust_girth": _torso_circ(underbust_level_y, 0.02),
+        "waist_girth": waist_scan[1] if waist_scan else _torso_circ(waist_level_y, 0.02),
+        "hip_girth": _section_circumference(vertices, hip_level_y, 0.025),  # hip is below arms, no exclusion needed
         "thigh_girth": _average_values([thigh_girth_left, thigh_girth_right]),
         "knee_girth": _average_values([knee_girth_left, knee_girth_right]),
         "calf_girth": _average_values([calf_girth_left, calf_girth_right]),
@@ -449,8 +652,16 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
         "upper_arm_girth": _average_values([upper_arm_girth_left, upper_arm_girth_right]),
         "wrist_girth": _average_values([wrist_girth_left, wrist_girth_right]),
         "shoulder_width": shoulder_width,
+        "shoulder_breadth_exact": shoulder_breadth_exact,
         "back_width": back_width,
         "chest_width": chest_width,
+        "chest_girth": _torso_circ(chest_girth_level_y, 0.02),
+        "shoulder_girth": _torso_circ(
+            float(_average_points([left_acromion, right_acromion])[1]) 
+            if left_acromion is not None and right_acromion is not None 
+            else torso_upper_y, 
+            0.03
+        ),
         "arm_length": arm_length,
         "total_crotch_length": total_crotch_length,
         "shoulder_slope": shoulder_slope,

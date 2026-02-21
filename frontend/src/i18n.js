@@ -110,6 +110,7 @@ export const translations = {
     displayOptions: "Display",
     showSkeleton: "Show Skeleton",
     showJoints: "Show Joints",
+    showMeasurementLines: "Measurement Lines",
 
     // Body Parts
     head: "Head",
@@ -194,9 +195,12 @@ export const translations = {
       ankle_girth: "Ankle Girth",
       upper_arm_girth: "Upper Arm Girth",
       wrist_girth: "Wrist Girth",
-      shoulder_width: "Shoulder Width (C7 arc)",
+      shoulder_width: "Shoulder Width",
+      shoulder_breadth_exact: "Shoulder Breadth (Exact)",
+      shoulder_girth: "Shoulder Girth",
       back_width: "Back Width",
       chest_width: "Chest Width",
+      chest_girth: "Chest Girth",
       arm_length: "Arm / Sleeve Length",
       total_crotch_length: "Total Crotch Length",
       shoulder_slope: "Shoulder Slope"
@@ -222,8 +226,10 @@ export const translations = {
       upper_arm_girth: "Midpoint between axilla and acromion – sleeve fullness.",
       wrist_girth: "Circumference at ulnar styloid – cuff opening.",
       shoulder_width: "ISO arc along the back from left to right acromion via C7.",
+      shoulder_girth: "Circumference around the shoulders (over both acromion points and under both armpits).",
       back_width: "Surface distance between posterior axilla points.",
       chest_width: "Surface distance between anterior axilla points.",
+      chest_girth: "Circumference at the nipple line level.",
       arm_length: "Surface path shoulder → elbow → wrist, arm slightly bent.",
       total_crotch_length: "Front waist center through crotch to back waist center.",
       shoulder_slope: "Angle between side-neck → acromion vector and the horizontal plane."
@@ -278,6 +284,7 @@ export const translations = {
     displayOptions: "显示选项",
     showSkeleton: "显示骨骼",
     showJoints: "显示关节点",
+    showMeasurementLines: "测量线",
 
     // Body Parts
     head: "头部",
@@ -362,9 +369,12 @@ export const translations = {
       ankle_girth: "踝围",
       upper_arm_girth: "上臂围",
       wrist_girth: "腕围",
-      shoulder_width: "肩宽（过 C7 弧长）",
+      shoulder_width: "肩宽",
+      shoulder_breadth_exact: "肩宽 (精确)",
+      shoulder_girth: "肩围",
       back_width: "背宽",
       chest_width: "胸宽",
+      chest_girth: "胸围（乳头线）",
       arm_length: "臂长 / 袖长",
       total_crotch_length: "全裆长",
       shoulder_slope: "肩斜度"
@@ -390,8 +400,10 @@ export const translations = {
       upper_arm_girth: "腋下与肩峰连线中点的围度（袖肥）。",
       wrist_girth: "尺骨茎突处的围度（袖口）。",
       shoulder_width: "按照 ISO，左 / 右肩峰点经颈椎点 C7 的后背弧长。",
+      shoulder_girth: "经肩峰点及腋下的肩部围度。",
       back_width: "两腋后点之间的水平表面距离。",
       chest_width: "两腋前点之间的水平表面距离。",
+      chest_girth: "经乳头线的水平围度。",
       arm_length: "肩峰点 → 肘点 → 腕点的表面距离，手臂微弯。",
       total_crotch_length: "前腰中心穿过裆底连接后腰中心的表面距离。",
       shoulder_slope: "颈侧点到肩峰点向量与水平面的夹角。"

@@ -12,6 +12,7 @@ export default function ViewerPanel({
   jointRotations,
   jointRotationsByPerson,
   showJoints,
+  showMeasurementLines,
   language
 }) {
   const mountRef = useRef(null)
@@ -20,6 +21,7 @@ export default function ViewerPanel({
   const rendererRef = useRef(null)
   const controlsRef = useRef(null)
   const personsRef = useRef([]) // Array of {mesh, bones, helpers} for each person
+  const measurementGroupRef = useRef(null)
   const frameIdRef = useRef(null)
   const raycasterRef = useRef(null)
   const mouseRef = useRef(new THREE.Vector2())
@@ -182,6 +184,19 @@ export default function ViewerPanel({
 
     try {
       const scene = sceneRef.current
+
+      // Clear previous measurement visualization
+      if (measurementGroupRef.current) {
+        scene.remove(measurementGroupRef.current)
+        measurementGroupRef.current.traverse(child => {
+          if (child.geometry) child.geometry.dispose()
+          if (child.material) {
+            if (Array.isArray(child.material)) child.material.forEach(m => m.dispose())
+            else child.material.dispose()
+          }
+        })
+        measurementGroupRef.current = null
+      }
 
       // Clear previous persons - with proper cleanup
       console.log('[Viewer] Clearing', personsRef.current.length, 'previous person(s)')
@@ -383,19 +398,19 @@ export default function ViewerPanel({
         // Keep relative positions but center them and place all on ground
         if (metadata && metadata.root_translation) {
           const rootTrans = metadata.root_translation
-          
+
           // Calculate relative position from center (for X and Z)
           // Keep relative positions but center them around origin
           const relativeX = rootTrans[0] - centerX
           const relativeZ = rootTrans[2] - centerZ  // Use original Z before flipping
-          
+
           // Set position: relative X/Z, Y will be adjusted based on mesh bounds
           skinnedMesh.position.set(
             relativeX,         // X: relative to center (keep relative positions)
             0,                 // Y: temporary, will be adjusted below
             -relativeZ        // Z: flip Z and use relative position
           )
-          
+
           // Calculate mesh bounding box to find the lowest point (feet)
           // This is in local space (mesh origin is at neck)
           geometry.computeBoundingBox()
@@ -413,11 +428,11 @@ export default function ViewerPanel({
               note: 'Centered and placed on ground, keeping relative positions'
             })
           } else {
-          console.log(`[Viewer] Person ${personIndex} positioned at:`, {
-            original: rootTrans,
+            console.log(`[Viewer] Person ${personIndex} positioned at:`, {
+              original: rootTrans,
               relative: [relativeX, relativeZ],
               note: 'Could not compute bounding box, using relative position'
-          })
+            })
           }
         }
 
@@ -669,7 +684,7 @@ export default function ViewerPanel({
       const bone = selectedPersonData.bones[boneIdx]
       console.log(`[Viewer] Applying rotation to ${jointName} (bone ${boneIdx}):`, rotation)
       console.log(`[Viewer]   - Bone name: ${bone.name}, Parent: ${bone.parent?.name || 'none'}`)
-      
+
       // Apply rotation in local space
       bone.rotation.set(
         rotation.x || 0,
@@ -702,6 +717,247 @@ export default function ViewerPanel({
       })
     })
   }, [showJoints])
+
+  // Measurement visualization lines (shoulder arc + chest circumference)
+  useEffect(() => {
+    const scene = sceneRef.current
+    if (!scene) return
+
+    // Clean up previous measurement visualization
+    if (measurementGroupRef.current) {
+      scene.remove(measurementGroupRef.current)
+      measurementGroupRef.current.traverse(child => {
+        if (child.geometry) child.geometry.dispose()
+        if (child.material) {
+          if (Array.isArray(child.material)) {
+            child.material.forEach(m => m.dispose())
+          } else {
+            child.material.dispose()
+          }
+        }
+      })
+      measurementGroupRef.current = null
+    }
+
+    if (!showMeasurementLines || !allRigData || selectedPerson < 0) return
+    if (selectedPerson >= allRigData.length) return
+
+    const rigData = allRigData[selectedPerson]
+    if (!rigData) return
+
+    const { mesh: meshData, skeleton: skel } = rigData
+    const measurementGroup = new THREE.Group()
+
+    // ── Find landmark joint indices ──
+    const findJoint = (name) => skel.joint_names.indexOf(name)
+
+    let leftAcromionIdx = findJoint('left_acromion')
+    let rightAcromionIdx = findJoint('right_acromion')
+    const neckIdx = findJoint('neck')
+
+    // Fallback to left_shoulder / right_shoulder if acromion not found
+    if (leftAcromionIdx < 0) leftAcromionIdx = findJoint('left_shoulder')
+    if (rightAcromionIdx < 0) rightAcromionIdx = findJoint('right_shoulder')
+
+    // ── 1) Shoulder Width (Straight Line) ──
+    // Red straight line from left acromion → right acromion
+    if (leftAcromionIdx >= 0 && rightAcromionIdx >= 0) {
+      const lp = skel.joint_positions[leftAcromionIdx]
+      const rp = skel.joint_positions[rightAcromionIdx]
+
+      const leftVec = new THREE.Vector3(lp[0], lp[1], lp[2])
+      const rightVec = new THREE.Vector3(rp[0], rp[1], rp[2])
+
+      // We can grab the neck just for the point marker if we want
+      const np = neckIdx >= 0 ? skel.joint_positions[neckIdx] : null
+      const neckVec = np ? new THREE.Vector3(np[0], np[1], np[2]) : null
+
+      const lineCurve = new THREE.LineCurve3(leftVec, rightVec)
+
+      // Draw as a tube for visibility
+      const tubeGeo = new THREE.TubeGeometry(lineCurve, 8, 0.004, 8, false)
+      const tubeMat = new THREE.MeshBasicMaterial({ color: 0xff0000 })
+      const tube = new THREE.Mesh(tubeGeo, tubeMat)
+      measurementGroup.add(tube)
+
+      // Landmark spheres at the key points
+      const landmarkColor = 0xffcc00
+      const sphereRadius = 0.012;
+      const pointsToDraw = [leftVec, rightVec]
+      if (neckVec) pointsToDraw.push(neckVec)
+
+      pointsToDraw.forEach(pos => {
+        const sphere = new THREE.Mesh(
+          new THREE.SphereGeometry(sphereRadius, 12, 12),
+          new THREE.MeshBasicMaterial({ color: landmarkColor })
+        )
+        sphere.position.copy(pos)
+        measurementGroup.add(sphere)
+      })
+    }
+
+    // ── 2) Chest / Bust Circumference Ring ──
+    // Green ring at bust level (22% below shoulder center, same as backend)
+    const leftShoulderIdx = leftAcromionIdx >= 0 ? leftAcromionIdx : findJoint('left_shoulder')
+    const rightShoulderIdx = rightAcromionIdx >= 0 ? rightAcromionIdx : findJoint('right_shoulder')
+    const leftHipIdx = findJoint('left_hip')
+    const rightHipIdx = findJoint('right_hip')
+
+    if (leftShoulderIdx >= 0 && rightShoulderIdx >= 0 && leftHipIdx >= 0 && rightHipIdx >= 0) {
+      const ls = skel.joint_positions[leftShoulderIdx]
+      const rs = skel.joint_positions[rightShoulderIdx]
+      const lh = skel.joint_positions[leftHipIdx]
+      const rh = skel.joint_positions[rightHipIdx]
+
+      const shoulderCenterY = (ls[1] + rs[1]) / 2
+      const hipCenterY = (lh[1] + rh[1]) / 2
+      const torsoSpan = shoulderCenterY - hipCenterY
+      // Match backend chest_girth_level_y = hip + 0.74 * torsoSpan (nipple line)
+      const bustLevelY = hipCenterY + 0.74 * torsoSpan
+
+      // Torso X-bounds to exclude arm vertices (match backend logic)
+      const torsoXMin = Math.min(ls[0], rs[0])
+      const torsoXMax = Math.max(ls[0], rs[0])
+      const torsoXPad = (torsoXMax - torsoXMin) * 0.05
+      const xLo = torsoXMin - torsoXPad
+      const xHi = torsoXMax + torsoXPad
+
+      // Extract cross-section vertices near bust level with adaptive tolerance
+      let tolerance = 0.015
+      let nearbyVerts = []
+      for (let attempt = 0; attempt < 5 && nearbyVerts.length < 20; attempt++) {
+        nearbyVerts = []
+        for (let i = 0; i < meshData.vertices.length; i++) {
+          const v = meshData.vertices[i]
+          if (Math.abs(v[1] - bustLevelY) <= tolerance && v[0] >= xLo && v[0] <= xHi) {
+            nearbyVerts.push({ x: v[0], z: v[2] })
+          }
+        }
+        tolerance *= 1.5
+      }
+
+      if (nearbyVerts.length >= 12) {
+        // Compute centroid
+        let cx = 0, cz = 0
+        nearbyVerts.forEach(p => { cx += p.x; cz += p.z })
+        cx /= nearbyVerts.length
+        cz /= nearbyVerts.length
+
+        // Radial binning: divide 360° into bins, keep farthest point per bin
+        const numBins = 72
+        const binSize = (2 * Math.PI) / numBins
+        const bins = new Array(numBins).fill(null)
+
+        nearbyVerts.forEach(p => {
+          const dx = p.x - cx
+          const dz = p.z - cz
+          let angle = Math.atan2(dz, dx) + Math.PI // [0, 2π]
+          const binIdx = Math.min(Math.floor(angle / binSize), numBins - 1)
+          const dist = Math.sqrt(dx * dx + dz * dz)
+
+          if (bins[binIdx] === null || dist > bins[binIdx].dist) {
+            bins[binIdx] = { x: p.x, z: p.z, dist }
+          }
+        })
+
+        // Collect ring points from bins
+        const ringPoints = []
+        for (let i = 0; i < numBins; i++) {
+          if (bins[i] !== null) {
+            ringPoints.push(new THREE.Vector3(bins[i].x, bustLevelY, bins[i].z))
+          }
+        }
+
+        if (ringPoints.length >= 8) {
+          const ringCurve = new THREE.CatmullRomCurve3(ringPoints, true, 'centripetal', 0.5)
+          const ringTubeGeo = new THREE.TubeGeometry(ringCurve, 96, 0.004, 8, true)
+          const ringTubeMat = new THREE.MeshBasicMaterial({ color: 0x00ff88, transparent: true, opacity: 0.9 })
+          const ringMesh = new THREE.Mesh(ringTubeGeo, ringTubeMat)
+          measurementGroup.add(ringMesh)
+        }
+      }
+    }
+
+    // ── 3) Shoulder Girth Horizontal Ring ──
+    // Purple ring at shoulder level
+    if (leftShoulderIdx >= 0 && rightShoulderIdx >= 0) {
+      const ls = skel.joint_positions[leftShoulderIdx]
+      const rs = skel.joint_positions[rightShoulderIdx]
+
+      const shoulderLevelY = (ls[1] + rs[1]) / 2
+
+      // Torso X-bounds to exclude arm vertices (match backend logic)
+      const torsoXMin = Math.min(ls[0], rs[0])
+      const torsoXMax = Math.max(ls[0], rs[0])
+      const torsoXPad = (torsoXMax - torsoXMin) * 0.05
+      const xLo = torsoXMin - torsoXPad
+      const xHi = torsoXMax + torsoXPad
+
+      // Extract cross-section vertices near shoulder level with adaptive tolerance
+      let tolerance = 0.015
+      let nearbyVerts = []
+      for (let attempt = 0; attempt < 5 && nearbyVerts.length < 20; attempt++) {
+        nearbyVerts = []
+        for (let i = 0; i < meshData.vertices.length; i++) {
+          const v = meshData.vertices[i]
+          if (Math.abs(v[1] - shoulderLevelY) <= tolerance && v[0] >= xLo && v[0] <= xHi) {
+            nearbyVerts.push({ x: v[0], z: v[2] })
+          }
+        }
+        tolerance *= 1.5
+      }
+
+      if (nearbyVerts.length >= 12) {
+        // Compute centroid
+        let cx = 0, cz = 0
+        nearbyVerts.forEach(p => { cx += p.x; cz += p.z })
+        cx /= nearbyVerts.length
+        cz /= nearbyVerts.length
+
+        // Radial binning: divide 360° into bins, keep farthest point per bin
+        const numBins = 72
+        const binSize = (2 * Math.PI) / numBins
+        const bins = new Array(numBins).fill(null)
+
+        nearbyVerts.forEach(p => {
+          const dx = p.x - cx
+          const dz = p.z - cz
+          let angle = Math.atan2(dz, dx) + Math.PI // [0, 2π]
+          const binIdx = Math.min(Math.floor(angle / binSize), numBins - 1)
+          const dist = Math.sqrt(dx * dx + dz * dz)
+
+          if (bins[binIdx] === null || dist > bins[binIdx].dist) {
+            bins[binIdx] = { x: p.x, z: p.z, dist }
+          }
+        })
+
+        // Collect ring points from bins
+        const ringPoints = []
+        for (let i = 0; i < numBins; i++) {
+          if (bins[i] !== null) {
+            ringPoints.push(new THREE.Vector3(bins[i].x, shoulderLevelY, bins[i].z))
+          }
+        }
+
+        if (ringPoints.length >= 8) {
+          const ringCurve = new THREE.CatmullRomCurve3(ringPoints, true, 'centripetal', 0.5)
+          const ringTubeGeo = new THREE.TubeGeometry(ringCurve, 96, 0.004, 8, true)
+          const ringTubeMat = new THREE.MeshBasicMaterial({ color: 0xaa22ff, transparent: true, opacity: 0.9 })
+          const ringMesh = new THREE.Mesh(ringTubeGeo, ringTubeMat)
+          measurementGroup.add(ringMesh)
+        }
+      }
+    }
+
+    // ── Position the measurement group the same as the person's helpers ──
+    const personData = personsRef.current[selectedPerson]
+    if (personData && personData.mesh) {
+      measurementGroup.position.copy(personData.mesh.position)
+    }
+
+    scene.add(measurementGroup)
+    measurementGroupRef.current = measurementGroup
+  }, [showMeasurementLines, allRigData, selectedPerson])
 
   return (
     <div className="viewer-container">
