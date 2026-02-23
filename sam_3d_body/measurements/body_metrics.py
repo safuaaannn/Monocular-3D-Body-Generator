@@ -568,47 +568,148 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
     elif right_shoulder is not None and right_elbow is not None and right_wrist is not None:
         arm_length = float(np.linalg.norm(right_shoulder - right_elbow) + np.linalg.norm(right_elbow - right_wrist))
 
+    def _surface_distance(vertices: np.ndarray, pt_a: np.ndarray, pt_b: np.ndarray, y_tolerance: float = 0.02, side: str = "back") -> Optional[float]:
+        """Calculates arc length over the skin surface between two points at roughly the same height.
+
+        Approach: X-bin the horizontal slice, pick the most-posterior (back) or
+        most-anterior (front) vertex per bin, then sum arc length left→right.
+        This keeps the path strictly on the skin surface instead of cutting
+        through the interior of the mesh.
+        """
+        base_y = float((pt_a[1] + pt_b[1]) / 2)
+
+        # Widen the Y slice until we have enough surface vertices.
+        tol = y_tolerance
+        slice_pts: Optional[np.ndarray] = None
+        for _ in range(4):
+            sp = _section_points(vertices, base_y, tol)
+            if sp.shape[0] >= 10:
+                slice_pts = sp
+                break
+            tol *= 1.5
+        if slice_pts is None:
+            return None
+
+        centroid_z = float(np.mean(slice_pts[:, 2]))
+
+        # --- Strictly split the slice into back / front halves ---
+        # Body convention: front = high Z, back = low Z.
+        # Using only Z < centroid_z (no tolerance offset) keeps us on the
+        # posterior skin and avoids leaking front-torso vertices in.
+        if side == "back":
+            half_mask = slice_pts[:, 2] < centroid_z
+        else:
+            half_mask = slice_pts[:, 2] > centroid_z
+
+        half_pts = slice_pts[half_mask]
+        if half_pts.shape[0] < 5:
+            # Tiny tolerance fallback — still strictly on the correct side
+            threshold = centroid_z + 0.01 if side == "back" else centroid_z - 0.01
+            half_mask = slice_pts[:, 2] < threshold if side == "back" else slice_pts[:, 2] > threshold
+            half_pts = slice_pts[half_mask]
+
+        if half_pts.shape[0] < 3:
+            return None
+
+        # --- Z outlier rejection ---
+        # Using absolute argmin/argmax to select the most-posterior vertex per bin
+        # would pick any artifact/noise vertex that happens to sit far behind the body,
+        # creating a sharp Z spike that can add 20–50 cm to the arc.
+        # Clip vertices beyond 2.5σ from the half's mean Z to remove these outliers.
+        z_vals = half_pts[:, 2]
+        z_mean = float(np.mean(z_vals))
+        z_std = float(np.std(z_vals)) + 1e-6  # avoid division by zero
+        if side == "back":
+            # Discard vertices that are anomalously far behind the body (very negative Z)
+            z_clip = z_mean - 2.5 * z_std
+            half_pts = half_pts[half_pts[:, 2] >= z_clip]
+        else:
+            # Discard vertices that are anomalously far in front
+            z_clip = z_mean + 2.5 * z_std
+            half_pts = half_pts[half_pts[:, 2] <= z_clip]
+
+        if half_pts.shape[0] < 3:
+            return None
+
+        # Restrict to the lateral (X) range spanned by the two landmarks.
+        min_x = min(float(pt_a[0]), float(pt_b[0]))
+        max_x = max(float(pt_a[0]), float(pt_b[0]))
+        range_mask = (half_pts[:, 0] >= min_x) & (half_pts[:, 0] <= max_x)
+        half_pts = half_pts[range_mask]
+
+        if half_pts.shape[0] < 2:
+            return abs(float(pt_a[0]) - float(pt_b[0]))
+
+        # --- X-bin and pick the skin-surface vertex per bin ---
+        # Use the median Z of the most-posterior 30% of each bin rather than the
+        # absolute argmin. This is robust against any remaining local outliers that
+        # survived the global clip above.
+        n_bins = min(30, half_pts.shape[0])
+        x_edges = np.linspace(min_x, max_x, n_bins + 1)
+        surface_pts: List[np.ndarray] = []
+        for i in range(n_bins):
+            bin_mask = (half_pts[:, 0] >= x_edges[i]) & (half_pts[:, 0] < x_edges[i + 1])
+            bin_pts = half_pts[bin_mask]
+            if bin_pts.shape[0] == 0:
+                continue
+            # Sort by Z: for "back", ascending (most posterior first).
+            sorted_z_idx = np.argsort(bin_pts[:, 2]) if side == "back" else np.argsort(bin_pts[:, 2])[::-1]
+            n_posterior = max(1, int(len(sorted_z_idx) * 0.30))
+            posterior_cluster = bin_pts[sorted_z_idx[:n_posterior]]
+            # Pick the cluster vertex closest to the cluster's median Z — avoids the extreme
+            target_z = float(np.median(posterior_cluster[:, 2]))
+            best_idx = int(np.argmin(np.abs(posterior_cluster[:, 2] - target_z)))
+            surface_pts.append(posterior_cluster[best_idx])
+
+        if len(surface_pts) < 2:
+            return abs(float(pt_a[0]) - float(pt_b[0]))
+
+        surface_arr = np.array(surface_pts)  # (K, 3)
+        surface_arr = surface_arr[np.argsort(surface_arr[:, 0])]  # sort left → right
+
+        # Arc length in the X-Z plane (horizontal surface curve).
+        diffs = np.diff(surface_arr[:, [0, 2]], axis=0)
+        return float(np.linalg.norm(diffs, axis=1).sum())
+
     shoulder_width = None
     if left_acromion is not None and right_acromion is not None:
-        shoulder_width = float(np.linalg.norm(left_acromion - right_acromion))
+        # Lateral (X-only) distance between the two acromion tips.
+        # This is the ISO biacromial breadth — the most reliable axis from
+        # monocular reconstruction (depth / Z is unreliable and inflates the arc).
+        lateral_span = abs(float(left_acromion[0]) - float(right_acromion[0]))
+
+        # Surface arc along the back (X-Z plane).
+        arc = _surface_distance(vertices, left_acromion, right_acromion, side="back")
+
+        if arc is not None:
+            # Physically, the back surface at shoulder height is nearly flat
+            # laterally: the arc is at most 15–20% longer than the lateral span.
+            # Monocular depth (Z) is unreliable and can inflate the arc by 50%+.
+            # Cap the arc to lateral × 1.20 so that Z-axis errors don't dominate.
+            shoulder_width = min(arc, lateral_span * 1.20)
+        else:
+            shoulder_width = lateral_span
 
     back_width = None
     if left_axilla_back is not None and right_axilla_back is not None:
-        back_width = float(np.linalg.norm(left_axilla_back[[0, 2]] - right_axilla_back[[0, 2]]))
+        back_arc = _surface_distance(vertices, left_axilla_back, right_axilla_back, side="back")
+        back_lateral = abs(float(left_axilla_back[0]) - float(right_axilla_back[0]))
+        if back_arc is not None:
+            back_width = min(back_arc, back_lateral * 1.20)
+        else:
+            back_width = back_lateral
     elif left_shoulder is not None and right_shoulder is not None:
-        back_width = float(np.linalg.norm(left_shoulder[[0]] - right_shoulder[[0]]))
+        back_arc = _surface_distance(vertices, left_shoulder, right_shoulder, side="back")
+        back_lateral = abs(float(left_shoulder[0]) - float(right_shoulder[0]))
+        if back_arc is not None:
+            back_width = min(back_arc, back_lateral * 1.20)
+        else:
+            back_width = back_lateral
 
-    # --- USER REQUESTED EXACT LOGIC IMPLEMENTATION ---
-    def _get_dist(verts: np.ndarray) -> float:
-        '''
-        The Euclidean distance between vertices.
-        The distance is found as the sum of each pair i 
-        of 3D vertices (i,0,:) and (i,1,:) 
-        :param verts: np.ndarray (N,2,3) - vertices used 
-                        to find distances
-        
-        Returns:
-        :param dist: float, sumed distances between vertices
-        '''
-        verts_distances = np.linalg.norm(verts[:, 1] - verts[:, 0],axis=1)
-        distance = np.sum(verts_distances)
-        distance_cm = distance * 100 # convert to cm
-        return distance_cm
-
+    # Keep a pure Euclidean straight-line version for "exact" reference
     shoulder_breadth_exact = None
-    if right_acromion is not None and left_acromion is not None:
-        # Create (1, 2, 3) array: 1 pair, 2 points (Right Acromion, Left Acromion), 3 coordinates
-        verts_array = np.array([[right_acromion, left_acromion]])
-        
-        # Call the user's exact function
-        shoulder_breadth_cm = _get_dist(verts_array)
-        
-        # Print the output to the console so the user can see it!
-        print(f"\n[USER DEFINED LOGIC] Shoulder Breadth (Right to Left Acromion): {shoulder_breadth_cm:.2f} cm", flush=True)
-        
-        # We store it in raw_measurements as meters so the pipeline doesn't break
-        # (Since the pipeline scales everything by 100 later, we divide by 100 here)
-        shoulder_breadth_exact = shoulder_breadth_cm / 100.0
+    if left_acromion is not None and right_acromion is not None:
+        shoulder_breadth_exact = float(np.linalg.norm(left_acromion - right_acromion))
 
     chest_width = None
     if left_axilla_front is not None and right_axilla_front is not None:

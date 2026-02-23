@@ -1,4 +1,4 @@
- import { useState, useCallback, useEffect, useRef, createContext } from 'react'
+import { useState, useCallback, useEffect, useRef, createContext } from 'react'
 import { Flex, Box, Button } from '@radix-ui/themes'
 import UploadPanel from './components/UploadPanel'
 import ViewerPanel from './components/ViewerPanel'
@@ -52,12 +52,23 @@ function App() {
   const [measurementLoading, setMeasurementLoading] = useState(false)
   const [measurementError, setMeasurementError] = useState(null)
   const [isMeasurementOverlayOpen, setIsMeasurementOverlayOpen] = useState(false)
+  const [showMeasurementLines, setShowMeasurementLines] = useState(false)
   const [showIntro, setShowIntro] = useState(true)
   const pollAttemptRef = useRef(0)
 
   const persistSessionState = useCallback((payload) => {
     if (typeof window === 'undefined') return
-    window.localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(payload))
+    try {
+      window.localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(payload))
+    } catch (e) {
+      // Gracefully handle QuotaExceededError for large session data
+      // The backend database already persists sessions, so this is non-critical
+      if (e.name === 'QuotaExceededError') {
+        console.warn('[Session] localStorage quota exceeded, skipping cache save. Session data is still preserved in backend.')
+      } else {
+        console.error('[Session] Failed to persist session state:', e)
+      }
+    }
   }, [])
 
   const clearSessionCache = useCallback(() => {
@@ -475,33 +486,35 @@ function App() {
       <div className="app-shell">
         <Flex className="app-container" gap="0">
           <Box className="left-panel">
-          <UploadPanel
-            onUpload={handleImageUpload}
-            loading={loading}
-            error={error}
-            language={language}
-            onToggleLanguage={toggleLanguage}
-            imagePreviewUrl={uploadedImageUrl}
-            onClearSession={handleClearSession}
-            onReprocess={handleReprocess}
-            hasCachedResult={Boolean(sessionMeta?.status === 'completed' && rigData)}
-            restoringSession={restoringSession}
-            sessionStatus={sessionMeta?.status}
-          />
-
-          {rigData && (
-            <ControlPanel
-              rigData={rigData}
-              selectedPerson={selectedPerson}
-              onPersonSelect={setSelectedPerson}
-              jointRotations={currentJointRotations}
-              onJointRotationChange={handleJointRotationChange}
-              onResetPose={handleResetPose}
-              showJoints={showJoints}
-              onToggleJoints={setShowJoints}
+            <UploadPanel
+              onUpload={handleImageUpload}
+              loading={loading}
+              error={error}
               language={language}
+              onToggleLanguage={toggleLanguage}
+              imagePreviewUrl={uploadedImageUrl}
+              onClearSession={handleClearSession}
+              onReprocess={handleReprocess}
+              hasCachedResult={Boolean(sessionMeta?.status === 'completed' && rigData)}
+              restoringSession={restoringSession}
+              sessionStatus={sessionMeta?.status}
             />
-          )}
+
+            {rigData && (
+              <ControlPanel
+                rigData={rigData}
+                selectedPerson={selectedPerson}
+                onPersonSelect={setSelectedPerson}
+                jointRotations={currentJointRotations}
+                onJointRotationChange={handleJointRotationChange}
+                onResetPose={handleResetPose}
+                showJoints={showJoints}
+                onToggleJoints={setShowJoints}
+                showMeasurementLines={showMeasurementLines}
+                onToggleMeasurementLines={setShowMeasurementLines}
+                language={language}
+              />
+            )}
           </Box>
 
           <Box className="right-panel">
@@ -513,6 +526,7 @@ function App() {
                 jointRotations={currentJointRotations}
                 jointRotationsByPerson={jointRotationsByPerson}
                 showJoints={showJoints}
+                showMeasurementLines={showMeasurementLines}
                 language={language}
               />
 

@@ -87,12 +87,15 @@ dist-ssr
 .idea/
 *.sublime-project
 *.sublime-workspace
-.DS_Store
 *.code-workspace
 
 # Project specific
 uploads/
 outputs/
+data/*.db
+data/*.db-*
+data/*.sqlite3
+data/*.sqlite
 *.pth
 *.ckpt
 *.pt
@@ -103,6 +106,12 @@ models/
 *.onnx
 *.trt
 *.engine
+*.bin
+*.weights
+*.msgpack
+*.pkl
+*.npy
+*.npz
 
 # Environment variables
 .env
@@ -114,5 +123,34 @@ models/
 
 # OS
 Thumbs.db
-.DS_Store
 
+
+# Execution logs
+pipeline_logs/
+multi_image_test_results/
+vertex_test_results/
+debug_summary.txt
+
+
+# Image assets (test inputs/outputs)
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.gif
+
+# Frontend build
+frontend/dist/
+
+# OS/IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Cache
+.pytest_cache/
+.coverage
+.cache/
+__pycache__/

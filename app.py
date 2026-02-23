@@ -16,6 +16,7 @@ from werkzeug.utils import secure_filename
 from notebook.utils import setup_sam_3d_body
 from sam_3d_body.metadata.mhr70 import pose_info as mhr70_pose_info
 from sam_3d_body.measurements import compute_measurements, MeasurementError
+from sam_3d_body.utils.pipeline_logger import PipelineLogger
 from session_store import SQLiteSessionStore
 
 app = Flask(__name__, static_folder='frontend/dist')
@@ -405,6 +406,9 @@ def process_session_job(session_id):
         print(f"[Worker] Missing session {session_id}")
         return
 
+    # Initialize pipeline logger
+    logger = PipelineLogger(session_id)
+
     update_session(session_id, status="processing")
     filepath = Path(session["filepath"])
     session_dir = Path(session["session_dir"])
@@ -413,24 +417,78 @@ def process_session_job(session_id):
         if estimator is None:
             init_model()
 
+        # Load original image
         img_bgr = cv2.imread(str(filepath))
         if img_bgr is None:
             raise RuntimeError("Could not read image file")
 
-        MAX_LONG_EDGE = 2048
         height, width = img_bgr.shape[:2]
+
+        # Log metadata
+        logger.log_metadata(
+            image_path=str(filepath),
+            original_size=[width, height],
+            image_filename=session.get('filename', 'unknown')
+        )
+
+        # Log original image
+        logger.log_image(img_bgr, "01_input_image.jpg", "(original uploaded image)")
+
+        # Resize if needed
+        MAX_LONG_EDGE = 2048
         long_edge = max(height, width)
+        resized = False
         if long_edge > MAX_LONG_EDGE:
             scale = MAX_LONG_EDGE / long_edge
             new_size = (int(width * scale), int(height * scale))
             print(f"[Worker] Resizing {session_id} from {width}x{height} to {new_size[0]}x{new_size[1]}")
             img_bgr = cv2.resize(img_bgr, new_size, interpolation=cv2.INTER_AREA)
+            resized = True
+
+            # Log resized image
+            logger.log_image(img_bgr, "02_preprocessed_image.jpg", "(after resize)")
+            logger.log_step("preprocessing", {
+                'action': 'resize',
+                'original_size': [width, height],
+                'new_size': new_size,
+                'scale_factor': scale
+            }, "image preprocessing")
+        else:
+            # No resize needed
+            logger.log_step("preprocessing", {
+                'action': 'none',
+                'size': [width, height],
+                'note': 'Image within size limit'
+            }, "image preprocessing")
 
         print(f"[Worker] Processing session {session_id}")
-        outputs = estimator.process_one_image(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
+        
+        # Pass logger to estimator for component-level logging
+        img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+        original_process = estimator.process_one_image
+        
+        # Temporarily patch estimator with logger
+        estimator._pipeline_logger = logger
+        outputs = estimator.process_one_image(img_rgb)
+        
         if not outputs:
             raise RuntimeError("No persons detected in image")
 
+        # Log SAM-3D-Body outputs
+        logger.log_step("sam3d_output", {
+            'num_persons': len(outputs),
+            'persons': [
+                {
+                    'vertices_shape': list(out['pred_vertices'].shape),
+                    'keypoints_3d_shape': list(out['pred_keypoints_3d'].shape),
+                    'focal_length': float(out['focal_length']),
+                    'bbox': out['bbox'].tolist() if 'bbox' in out else None
+                }
+                for out in outputs
+            ]
+        }, "SAM-3D-Body model output")
+
+        # Export rigged models
         rig_paths = export_rigged_models(
             outputs,
             estimator.faces,
@@ -441,10 +499,19 @@ def process_session_job(session_id):
         if not rig_paths:
             raise RuntimeError("Failed to generate rig data")
 
+        # Load and log rig data
         rig_data_list = []
-        for rig_path in rig_paths:
+        for i, rig_path in enumerate(rig_paths):
             with open(rig_path, 'r', encoding='utf-8') as f:
-                rig_data_list.append(json.load(f))
+                rig_data = json.load(f)
+                rig_data_list.append(rig_data)
+                
+                # Log individual rig data
+                logger.log_json(
+                    rig_data,
+                    f"08_rigging_person_{i+1}.json",
+                    f"(rigged mesh for person {i+1})"
+                )
 
         update_session(
             session_id,
@@ -453,10 +520,15 @@ def process_session_job(session_id):
             rig_data=rig_data_list,
             error=None,
         )
+        
+        # Create summary
+        logger.create_summary()
+        
         print(f"[Worker] Session {session_id} completed ({len(rig_data_list)} person)")
 
     except Exception as exc:
         print(f"[Worker] Session {session_id} failed: {exc}")
+        logger.log_json({'error': str(exc), 'type': type(exc).__name__}, "error.json", "(processing error)")
         update_session(session_id, status="failed", error=str(exc))
 
 

@@ -120,6 +120,16 @@ class SAM3DBodyEstimator:
                 default_to_full_image=False,
             )
             print("Found boxes:", boxes)
+            
+            # Log VitDet output
+            if hasattr(self, '_pipeline_logger') and self._pipeline_logger.enabled:
+                self._pipeline_logger.log_step("vitdet_detector", {
+                    'num_detections': len(boxes),
+                    'bboxes': boxes.tolist(),
+                    'detection_threshold': bbox_thr,
+                    'nms_threshold': nms_thr
+                }, "VitDet human detection")
+            
             self.is_crop = True
         else:
             boxes = np.array([0, 0, width, height]).reshape(1, 4)
@@ -150,6 +160,14 @@ class SAM3DBodyEstimator:
             print("Running SAM to get mask from bbox...")
             # Generate masks using SAM2
             masks, masks_score = self.sam.run_sam(img, boxes)
+            
+            # Log SAM output
+            if hasattr(self, '_pipeline_logger') and self._pipeline_logger.enabled:
+                self._pipeline_logger.log_step("sam2_segmentor", {
+                    'num_masks': len(masks) if masks is not None else 0,
+                    'masks_shape': masks.shape if masks is not None else None,
+                    'masks_scores': masks_score.tolist() if masks_score is not None else None
+                }, "SAM 2.1 segmentation")
         else:
             masks, masks_score = None, None
 
@@ -173,6 +191,17 @@ class SAM3DBodyEstimator:
                 batch["img"]
             )
             batch["cam_int"] = cam_int.clone()
+            
+            # Log MoGe2 output
+            if hasattr(self, '_pipeline_logger') and self._pipeline_logger.enabled:
+                intrinsics_np = cam_int.cpu().numpy()[0]  # Remove batch dim
+                self._pipeline_logger.log_step("moge2_fov_estimator", {
+                    'camera_intrinsics_matrix': intrinsics_np.tolist(),
+                    'focal_length_x': float(intrinsics_np[0, 0]),
+                    'focal_length_y': float(intrinsics_np[1, 1]),
+                    'principal_point_x': float(intrinsics_np[0, 2]),
+                    'principal_point_y': float(intrinsics_np[1, 2])
+                }, "MoGe2 camera intrinsics")
         else:
             cam_int = batch["cam_int"].clone()
 
@@ -191,6 +220,63 @@ class SAM3DBodyEstimator:
         out = pose_output["mhr"]
         out = recursive_to(out, "cpu")
         out = recursive_to(out, "numpy")
+        
+        # Log MHR model outputs
+        if hasattr(self, '_pipeline_logger') and self._pipeline_logger.enabled:
+            mhr_log_data = {
+                'num_persons': batch["img"].shape[1],
+                'output_keys': list(out.keys()),
+                'persons': []
+            }
+            
+            for idx in range(batch["img"].shape[1]):
+                person_data = {
+                    'person_id': idx + 1,
+                    'vertices_shape': list(out["pred_vertices"][idx].shape),
+                    'num_vertices': int(out["pred_vertices"][idx].shape[0]),
+                    'keypoints_3d_shape': list(out["pred_keypoints_3d"][idx].shape),
+                    'num_keypoints': int(out["pred_keypoints_3d"][idx].shape[0]),
+                    'joint_coords_shape': list(out["pred_joint_coords"][idx].shape),
+                    'num_joints': int(out["pred_joint_coords"][idx].shape[0]),
+                    'focal_length': float(out["focal_length"][idx]),
+                    'camera_translation': out["pred_cam_t"][idx].tolist(),
+                    'global_rotation': out["global_rot"][idx].tolist(),
+                    'parameters': {
+                        'body_pose_shape': list(out["body_pose"][idx].shape),
+                        'hand_pose_shape': list(out["hand"][idx].shape),
+                        'scale_params_shape': list(out["scale"][idx].shape),
+                        'shape_params_shape': list(out["shape"][idx].shape),
+                        'expression_params_shape': list(out["face"][idx].shape),
+                    }
+                }
+                mhr_log_data['persons'].append(person_data)
+            
+            self._pipeline_logger.log_step("mhr_model_output", mhr_log_data, "MHR parametric body model")
+            
+            # Save detailed MHR parameters for first person
+            if batch["img"].shape[1] > 0:
+                detailed_params = {
+                    'person_1_parameters': {
+                        'body_pose': out["body_pose"][0].tolist(),
+                        'hand_pose': out["hand"][0].tolist(),
+                        'scale': out["scale"][0].tolist(),
+                        'shape': out["shape"][0].tolist(),
+                        'face_expression': out["face"][0].tolist(),
+                        'global_rotation': out["global_rot"][0].tolist(),
+                    },
+                    'person_1_outputs': {
+                        'keypoints_3d': out["pred_keypoints_3d"][0].tolist(),
+                        'keypoints_2d': out["pred_keypoints_2d"][0].tolist(),
+                        'camera_translation': out["pred_cam_t"][0].tolist(),
+                        'focal_length': float(out["focal_length"][0]),
+                    }
+                }
+                self._pipeline_logger.log_json(
+                    detailed_params,
+                    "04_mhr_detailed_params.json",
+                    "(detailed MHR parameters for person 1)"
+                )
+        
         all_out = []
         for idx in range(batch["img"].shape[1]):
             all_out.append(

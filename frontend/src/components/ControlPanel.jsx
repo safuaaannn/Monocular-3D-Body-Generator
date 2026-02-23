@@ -37,6 +37,8 @@ export default function ControlPanel({
   onResetPose,
   showJoints,
   onToggleJoints,
+  showMeasurementLines,
+  onToggleMeasurementLines,
   language
 }) {
   const [showDebug, setShowDebug] = useState(false)
@@ -93,6 +95,10 @@ export default function ControlPanel({
               <Flex justify="between" align="center">
                 <Text size="2">{t.showJoints}</Text>
                 <Switch checked={showJoints} onCheckedChange={onToggleJoints} />
+              </Flex>
+              <Flex justify="between" align="center">
+                <Text size="2">{t.showMeasurementLines}</Text>
+                <Switch checked={showMeasurementLines} onCheckedChange={onToggleMeasurementLines} />
               </Flex>
             </Flex>
           </Box>

@@ -759,8 +759,8 @@ export default function ViewerPanel({
     if (leftAcromionIdx < 0) leftAcromionIdx = findJoint('left_shoulder')
     if (rightAcromionIdx < 0) rightAcromionIdx = findJoint('right_shoulder')
 
-    // ── 1) Shoulder Width (Straight Line) ──
-    // Red straight line from left acromion → right acromion
+    // ── 1) Shoulder Width (Surface Distance) ──
+    // Orange curve across the back surface from left acromion → right acromion
     if (leftAcromionIdx >= 0 && rightAcromionIdx >= 0) {
       const lp = skel.joint_positions[leftAcromionIdx]
       const rp = skel.joint_positions[rightAcromionIdx]
@@ -768,25 +768,118 @@ export default function ViewerPanel({
       const leftVec = new THREE.Vector3(lp[0], lp[1], lp[2])
       const rightVec = new THREE.Vector3(rp[0], rp[1], rp[2])
 
-      // We can grab the neck just for the point marker if we want
-      const np = neckIdx >= 0 ? skel.joint_positions[neckIdx] : null
-      const neckVec = np ? new THREE.Vector3(np[0], np[1], np[2]) : null
+      const shoulderLevelY = (lp[1] + rp[1]) / 2
 
-      const lineCurve = new THREE.LineCurve3(leftVec, rightVec)
+      // First pass: collect the shoulder-level slice to compute its own centroid Z.
+      // Using the whole-mesh centroid (old approach) drifts the threshold toward the
+      // front of the body and lets front-torso vertices leak into the "back" filter.
+      let tolerance = 0.02
+      let sliceVerts = []
+      for (let attempt = 0; attempt < 4 && sliceVerts.length < 10; attempt++) {
+        sliceVerts = []
+        for (let i = 0; i < meshData.vertices.length; i++) {
+          const v = meshData.vertices[i]
+          if (Math.abs(v[1] - shoulderLevelY) <= tolerance) sliceVerts.push(v)
+        }
+        tolerance *= 1.5
+      }
 
-      // Draw as a tube for visibility
-      const tubeGeo = new THREE.TubeGeometry(lineCurve, 8, 0.004, 8, false)
-      const tubeMat = new THREE.MeshBasicMaterial({ color: 0xff0000 })
-      const tube = new THREE.Mesh(tubeGeo, tubeMat)
-      measurementGroup.add(tube)
+      // Centroid Z of the shoulder slice (front+back average = body center at this height)
+      let centroidZ = 0
+      sliceVerts.forEach(v => { centroidZ += v[2] })
+      centroidZ /= Math.max(1, sliceVerts.length)
 
-      // Landmark spheres at the key points
+      // Second pass: strictly posterior half — Z < centroidZ, no +0.05 offset.
+      // The +0.05 offset was the main cause of the path cutting through the interior.
+      let nearbyVerts = sliceVerts
+        .filter(v => v[2] < centroidZ)
+        .map(v => ({ x: v[0], z: v[2] }))
+
+      if (nearbyVerts.length < 5) {
+        // Minimal fallback tolerance, still on the back side
+        nearbyVerts = sliceVerts
+          .filter(v => v[2] < centroidZ + 0.01)
+          .map(v => ({ x: v[0], z: v[2] }))
+      }
+
+      if (nearbyVerts.length > 5) {
+        // Z outlier rejection: remove vertices beyond 2.5σ behind the mean.
+        // Absolute min-Z per bin would pick any mesh artifact sitting far behind
+        // the body, creating a Z spike that inflates the visual arc by 20-50 cm.
+        let zSum = 0
+        nearbyVerts.forEach(v => { zSum += v.z })
+        const zMean = zSum / nearbyVerts.length
+        let zSqSum = 0
+        nearbyVerts.forEach(v => { zSqSum += (v.z - zMean) ** 2 })
+        const zStd = Math.sqrt(zSqSum / nearbyVerts.length) + 1e-6
+        const zClip = zMean - 2.5 * zStd
+        nearbyVerts = nearbyVerts.filter(v => v.z >= zClip)
+
+        // X-bin the back-half vertices; use robust median-of-bottom-30% per bin.
+        const minX = Math.min(lp[0], rp[0])
+        const maxX = Math.max(lp[0], rp[0])
+        const numBins = 15;
+        const binSize = (maxX - minX) / numBins;
+
+        // Group vertices into X-axis bins
+        const bins = new Array(numBins).fill(null).map(() => []);
+        for (const v of nearbyVerts) {
+          if (v.x >= minX && v.x <= maxX) {
+            let binIdx = Math.floor((v.x - minX) / binSize);
+            if (binIdx >= numBins) binIdx = numBins - 1;
+            bins[binIdx].push(v);
+          }
+        }
+
+        const curvePts = [leftVec];
+
+        // For each bin: sort by Z ascending, take bottom 30% (most posterior),
+        // then use the median of that cluster — robust against local outliers.
+        for (let i = 0; i < numBins; i++) {
+          if (bins[i].length > 0) {
+            bins[i].sort((a, b) => a.z - b.z)  // ascending: most posterior first
+            const nPosterior = Math.max(1, Math.floor(bins[i].length * 0.30))
+            const cluster = bins[i].slice(0, nPosterior)
+            // Median Z of the cluster
+            const midIdx = Math.floor(cluster.length / 2)
+            const medianVert = cluster[midIdx]
+            curvePts.push(new THREE.Vector3(medianVert.x, shoulderLevelY, medianVert.z));
+          }
+        }
+
+        curvePts.push(rightVec);
+
+        // Crucial: Sort strictly by X to ensure continuous flow
+        curvePts.sort((a, b) => a.x - b.x);
+
+        if (curvePts.length >= 3) {
+          // Use CatmullRomCurve3 for a smooth spline through the skin points
+          const backCurve = new THREE.CatmullRomCurve3(curvePts, false, 'centripetal', 0.5)
+          const tubeGeo = new THREE.TubeGeometry(backCurve, 48, 0.005, 8, false)
+          const tubeMat = new THREE.MeshBasicMaterial({ color: 0xff0000 })
+          const tube = new THREE.Mesh(tubeGeo, tubeMat)
+          measurementGroup.add(tube)
+        } else {
+          // Fallback to straight line
+          const fallbackCurve = new THREE.LineCurve3(leftVec, rightVec)
+          measurementGroup.add(new THREE.Mesh(
+            new THREE.TubeGeometry(fallbackCurve, 8, 0.005, 8, false),
+            new THREE.MeshBasicMaterial({ color: 0xff0000 })
+          ))
+        }
+      } else {
+        // Fallback to straight line
+        const fallbackCurve = new THREE.LineCurve3(leftVec, rightVec)
+        measurementGroup.add(new THREE.Mesh(
+          new THREE.TubeGeometry(fallbackCurve, 8, 0.004, 8, false),
+          new THREE.MeshBasicMaterial({ color: 0xff0000 })
+        ))
+      }
+
+      // Landmark spheres at the keys points
       const landmarkColor = 0xffcc00
       const sphereRadius = 0.012;
-      const pointsToDraw = [leftVec, rightVec]
-      if (neckVec) pointsToDraw.push(neckVec)
-
-      pointsToDraw.forEach(pos => {
+      [leftVec, rightVec].forEach(pos => {
         const sphere = new THREE.Mesh(
           new THREE.SphereGeometry(sphereRadius, 12, 12),
           new THREE.MeshBasicMaterial({ color: landmarkColor })
