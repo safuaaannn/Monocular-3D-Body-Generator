@@ -30,6 +30,8 @@ MEASUREMENT_META: Dict[str, MeasurementMeta] = {
     "bust_girth": MeasurementMeta("bust_girth", "cm", True, "girth"),
     "underbust_girth": MeasurementMeta("underbust_girth", "cm", True, "girth"),
     "waist_girth": MeasurementMeta("waist_girth", "cm", True, "girth"),
+    "trouser_waist_girth": MeasurementMeta("trouser_waist_girth", "cm", True, "girth"),
+    "seat_girth": MeasurementMeta("seat_girth", "cm", True, "girth"),
     "hip_girth": MeasurementMeta("hip_girth", "cm", True, "girth"),
     "thigh_girth": MeasurementMeta("thigh_girth", "cm", True, "girth"),
     "knee_girth": MeasurementMeta("knee_girth", "cm", True, "girth"),
@@ -381,22 +383,75 @@ def _axilla_points(vertices: np.ndarray, level_y: float, center_x: float, side: 
     return front, back
 
 
-def _crotch_point(vertices: np.ndarray, hip_center: Optional[np.ndarray], knee_level_y: Optional[float], ground_y: float) -> Optional[np.ndarray]:
+def _crotch_point(
+    vertices: np.ndarray,
+    hip_center: Optional[np.ndarray],
+    actual_height_m: float,
+    ground_y: float,
+) -> Optional[np.ndarray]:
+    """Find the crotch / perineum point using a top-down bifurcation scan.
+
+    Scans downward from above the hip (54 % stature) to 32 % stature.
+    At each horizontal slice the inner edges of the left and right halves are
+    compared.  While the gap between them is ≤ 1.5 cm the two legs are still
+    merged (pelvis floor / perineum region).  The *lowest* such merged level
+    is the crotch.  A vertex at that Y in the narrow medial band is returned.
+
+    Falls back to a tight search window 0–10 cm below the hip joints when the
+    bifurcation scan finds nothing.
+    """
     if hip_center is None:
         return None
-    y_min = ground_y + 0.05
-    y_max = hip_center[1]
-    lower = knee_level_y if knee_level_y is not None else y_min
-    mask = (
-        (vertices[:, 1] < y_max)
-        & (vertices[:, 1] > lower - 0.05)
-        & (np.abs(vertices[:, 0] - hip_center[0]) < 0.12)
-        & (np.abs(vertices[:, 2] - hip_center[2]) < 0.2)
+
+    x_center = float(hip_center[0])
+
+    # ── Primary: top-down bifurcation scan ────────────────────────────────
+    # Crotch is anatomically at 44–47 % stature; scan 32–54 % to bracket it.
+    y_hi = ground_y + 0.54 * actual_height_m
+    y_lo = ground_y + 0.32 * actual_height_m
+    scan_ys = np.linspace(y_hi, y_lo, 80)   # ~0.3 cm per step
+
+    last_merged_y: Optional[float] = None
+    for y in scan_ys:
+        slice_pts = vertices[np.abs(vertices[:, 1] - float(y)) < 0.015]
+        if slice_pts.shape[0] < 8:
+            continue
+        # ±20 cm X window excludes arms hanging at hip level
+        inner = slice_pts[np.abs(slice_pts[:, 0] - x_center) < 0.20]
+        if inner.shape[0] < 6:
+            continue
+
+        left_half  = inner[inner[:, 0] <  x_center]
+        right_half = inner[inner[:, 0] >= x_center]
+        if left_half.shape[0] == 0 or right_half.shape[0] == 0:
+            continue
+
+        # Lateral gap between inner edges of the two halves.
+        # gap ≤ 0 → merged (one body); gap > 0 → separate legs.
+        gap = float(right_half[:, 0].min()) - float(left_half[:, 0].max())
+        if gap < 0.015:   # ≤ 1.5 cm counts as "still merged"
+            last_merged_y = float(y)
+
+    if last_merged_y is not None:
+        crotch_slice = vertices[np.abs(vertices[:, 1] - last_merged_y) < 0.025]
+        inner = crotch_slice[np.abs(crotch_slice[:, 0] - x_center) < 0.12]
+        if inner.shape[0] > 0:
+            return inner[int(np.argmin(inner[:, 1]))]
+
+    # ── Fallback: tight window just below the hip joints ──────────────────
+    # The perineum sits 3–8 cm below the acetabulum.
+    y_tight_hi = float(hip_center[1]) + 0.01
+    y_tight_lo = float(hip_center[1]) - 0.10
+    tight_mask = (
+        (vertices[:, 1] >= y_tight_lo)
+        & (vertices[:, 1] <= y_tight_hi)
+        & (np.abs(vertices[:, 0] - x_center) < 0.08)
     )
-    candidates = vertices[mask]
-    if candidates.shape[0] == 0:
-        return None
-    return candidates[int(np.argmin(candidates[:, 1]))]
+    candidates = vertices[tight_mask]
+    if candidates.shape[0] > 0:
+        return candidates[int(np.argmin(candidates[:, 1]))]
+
+    return None
 
 
 def _landmark_to_list(point: Optional[np.ndarray]) -> Optional[List[float]]:
@@ -497,27 +552,158 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
     _arm_excl_centers_torso = [c for c in [_left_arm_excl_mid, _right_arm_excl_mid] if c is not None]
 
     def _torso_circ(y: float, thickness: float = 0.015) -> Optional[float]:
-        """Convenience: torso circumference at y with arm exclusion."""
-        # Recompute per-arm exclusion center at exact y
-        lc = _arm_center_at_y(left_shoulder,  left_elbow,  y) if left_shoulder  is not None and left_elbow  is not None else None
-        rc = _arm_center_at_y(right_shoulder, right_elbow, y) if right_shoulder is not None and right_elbow is not None else None
+        """Convenience: torso circumference at y with full arm-chain exclusion.
+
+        Uses the full shoulder→elbow→wrist chain (plus extrapolation) so that
+        arm exclusion works at ALL scan levels, including waist levels that sit
+        below the elbow where shoulder→elbow interpolation alone returns None.
+        """
+        lc = _full_arm_center_at_y(left_shoulder,  left_elbow,  left_wrist,  y)
+        rc = _full_arm_center_at_y(right_shoulder, right_elbow, right_wrist, y)
         centers = [c for c in [lc, rc] if c is not None]
         return _torso_girth(vertices, y, thickness, x_bounds=torso_x_bounds, arm_exclusion_centers=centers)
 
-    # Waist scan using arm-exclusion circumference
-    _ys = np.linspace(hip_level_y + 0.03, torso_upper_y - 0.05, 30)
+    def _wide_circ(y: float, thickness: float = 0.020) -> Optional[float]:
+        """Like _torso_circ but with NO shoulder-width X-clip.
+
+        Used for seat / lower-pelvis scans where the hips/buttocks can exceed
+        biacromial shoulder breadth.  arm_radius=0.15 m catches forearm+hand
+        which hang at approximately this height in a standard anatomical pose.
+        """
+        lc = _full_arm_center_at_y(left_shoulder,  left_elbow,  left_wrist,  y)
+        rc = _full_arm_center_at_y(right_shoulder, right_elbow, right_wrist, y)
+        centers = [c for c in [lc, rc] if c is not None]
+        return _torso_girth(vertices, y, thickness, x_bounds=None,
+                            arm_exclusion_centers=centers, arm_radius=0.15)
+
+    def _full_arm_center_at_y(
+        shoulder: Optional[np.ndarray],
+        elbow: Optional[np.ndarray],
+        wrist: Optional[np.ndarray],
+        y: float,
+        wrist_fallback_radius: float = 0.15,
+    ) -> Optional[np.ndarray]:
+        """Find arm-bone centre at height y, walking the full shoulder→elbow→wrist
+        chain, then extrapolating if needed.
+
+        Steps:
+          1. shoulder→elbow linear interpolation (t in [0,1])
+          2. elbow→wrist linear interpolation (t in [0,1])
+          3. wrist positional fallback (within wrist_fallback_radius vertically)
+          4. Extrapolate shoulder→elbow beyond the elbow (t in (1, 2]) so that
+             waist/hip-level arms are found even when the wrist joint is absent.
+        """
+        # 1. Upper arm segment (shoulder → elbow)
+        if shoulder is not None and elbow is not None:
+            c = _arm_center_at_y(shoulder, elbow, y)
+            if c is not None:
+                return c
+        # 2. Forearm segment (elbow → wrist)
+        if elbow is not None and wrist is not None:
+            c = _arm_center_at_y(elbow, wrist, y)
+            if c is not None:
+                return c
+        # 3. Wrist fallback: wrist joint is close enough vertically
+        if wrist is not None and abs(float(wrist[1]) - y) < wrist_fallback_radius:
+            return wrist
+        # 4. Extrapolate shoulder→elbow direction past the elbow.
+        #    At waist level the elbow is typically just above (t ≈ 1.1–1.3),
+        #    and at hip level t ≈ 1.5–1.8 — both within the 2× cap.
+        if shoulder is not None and elbow is not None:
+            dy = float(elbow[1]) - float(shoulder[1])
+            if abs(dy) > 1e-6:
+                t = (y - float(shoulder[1])) / dy
+                if 1.0 < t <= 2.0:
+                    return shoulder + t * (elbow - shoulder)
+        return None
+
+    # Waist scan using arm-exclusion circumference.
+    #
+    # Anchor on absolute stature, NOT skeleton-relative proportions.
+    # "Just above the navel" corresponds to the ISO 7250 definition:
+    # minimum circumference between the last rib and the iliac crest.
+    #   60 % ≈ navel level    (floor; iliac-crest region is below this)
+    #   68 % ≈ lower-rib      (ceiling; well below underbust at ~73–74 %)
+    # Minimum scan in [60 %, 68 %]:
+    #   – lean/athletic body → minimum at natural waist indentation (~61–63 %)
+    #   – overweight body    → minimum at above-belly zone (~65–68 %, just
+    #                          below lower ribs) — the ISO-compliant waist
+    # Full arm-chain exclusion (_full_arm_center_at_y) now covers all Y levels
+    # in this range, including those below the elbow where the old
+    # shoulder→elbow-only code produced no exclusion centre.
+    _waist_lo_y = ground_y + 0.60 * actual_height_m
+    _waist_hi_y = ground_y + 0.68 * actual_height_m
+    _ys = np.linspace(_waist_lo_y, _waist_hi_y, 30)
     waist_scan: Optional[Tuple[float, float]] = None
     for _y in _ys:
         _g = _torso_circ(float(_y), 0.015)
         if _g is not None and (waist_scan is None or _g < waist_scan[1]):
             waist_scan = (float(_y), float(_g))
-    waist_level_y = float(waist_scan[0]) if waist_scan else float(hip_level_y + 0.15 * torso_span)
+    waist_level_y = float(waist_scan[0]) if waist_scan else float((_waist_lo_y + _waist_hi_y) * 0.5)
+
+    # ── Trouser-waist scan: minimum girth in [60 %, 63 %] of stature ──
+    # 60 % ≈ navel / lower-iliac region (just below the natural waist indentation)
+    # 63 % ≈ upper iliac crest — where a trouser/jean waistband actually rests.
+    # Scanning for the minimum gives the tightest band in this zone, which is
+    # the value size charts use for "trouser waist".
+    # Uses _torso_circ (shoulder-width X-clip + full arm-chain exclusion).
+    _tw_lo_y = ground_y + 0.60 * actual_height_m
+    _tw_hi_y = ground_y + 0.63 * actual_height_m
+    trouser_waist_scan: Optional[Tuple[float, float]] = None
+    for _y in np.linspace(_tw_lo_y, _tw_hi_y, 30):
+        _g = _torso_circ(float(_y), 0.015)
+        if _g is not None and (trouser_waist_scan is None or _g < trouser_waist_scan[1]):
+            trouser_waist_scan = (float(_y), float(_g))
+    trouser_waist_level_y = (
+        float(trouser_waist_scan[0]) if trouser_waist_scan
+        else float((_tw_lo_y + _tw_hi_y) * 0.5)
+    )
+
+    # ── Seat scan: minimum girth in [55 %, 57 %] of stature ──
+    # 55 % ≈ sub-iliac / upper greater-trochanter zone
+    # 57 % ≈ trochanter level — widest cross-section that a trouser leg must clear.
+    # Uses _wide_circ (NO shoulder-width X-clip) because the pelvis/buttocks
+    # routinely exceed shoulder breadth; arm_radius=0.15 m catches forearm+hand.
+    _seat_lo_y = ground_y + 0.55 * actual_height_m
+    _seat_hi_y = ground_y + 0.57 * actual_height_m
+    seat_scan: Optional[Tuple[float, float]] = None
+    for _y in np.linspace(_seat_lo_y, _seat_hi_y, 20):
+        _g = _wide_circ(float(_y), 0.020)
+        if _g is not None and (seat_scan is None or _g < seat_scan[1]):
+            seat_scan = (float(_y), float(_g))
+    seat_level_y = (
+        float(seat_scan[0]) if seat_scan
+        else float((_seat_lo_y + _seat_hi_y) * 0.5)
+    )
+
+    # ── Hip girth scan: maximum girth in [50 %, 57 %] of stature ──
+    #
+    # ISO 7250-1 definition: "maximum horizontal girth around the hips and
+    # buttocks".  This maximum occurs at the greater-trochanter level
+    # (≈ 52–55 % of stature from the ground), NOT at the hip joint
+    # (≈ 47–50 %, which is at crotch height where the body cross-section
+    # begins to split into two separate leg tubes).
+    #
+    # Unlike the waist (scan for MINIMUM), we scan for the MAXIMUM girth.
+    # Arm exclusion is applied dynamically at each Y level via _wide_circ
+    # (full shoulder→elbow→wrist chain, arm_radius=0.15 m, no X-clip).
+    _hip_girth_lo_y = ground_y + 0.50 * actual_height_m
+    _hip_girth_hi_y = ground_y + 0.57 * actual_height_m
+    hip_girth_scan: Optional[Tuple[float, float]] = None
+    for _y in np.linspace(_hip_girth_lo_y, _hip_girth_hi_y, 30):
+        _g = _wide_circ(float(_y), 0.020)
+        if _g is not None and (hip_girth_scan is None or _g > hip_girth_scan[1]):
+            hip_girth_scan = (float(_y), float(_g))
+    hip_girth_level_y = (
+        float(hip_girth_scan[0]) if hip_girth_scan
+        else float((_hip_girth_lo_y + _hip_girth_hi_y) * 0.5)
+    )
 
     thigh_level_y = hip_level_y - 0.25 * (hip_level_y - knee_level_y)
     calf_level_y = knee_level_y - 0.45 * (knee_level_y - ankle_level_y)
 
-    crotch_point = _crotch_point(vertices, hip_center, knee_level_y, ground_y)
-    inside_leg = (crotch_point[1] - ground_y) if crotch_point is not None else hip_level_y - ground_y
+    crotch_point = _crotch_point(vertices, hip_center, actual_height_m, ground_y)
+    inside_leg = (crotch_point[1] - ground_y) if crotch_point is not None else actual_height_m * 0.46
 
     torso_center_x = hip_center[0] if hip_center is not None else 0.0
     axilla_level_y     = hip_level_y + 0.70 * (torso_upper_y - hip_level_y)  # armpit — chest_width
@@ -745,7 +931,13 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
         "bust_girth": _torso_circ(bust_level_y, 0.02),
         "underbust_girth": _torso_circ(underbust_level_y, 0.02),
         "waist_girth": waist_scan[1] if waist_scan else _torso_circ(waist_level_y, 0.02),
-        "hip_girth": _section_circumference(vertices, hip_level_y, 0.025),  # hip is below arms, no exclusion needed
+        # Trouser waist: minimum in [60 %, 63 %] of stature (iliac crest zone).
+        "trouser_waist_girth": trouser_waist_scan[1] if trouser_waist_scan else _torso_circ(trouser_waist_level_y, 0.015),
+        # Seat girth: minimum in [55 %, 57 %] of stature (trochanter zone).
+        "seat_girth": seat_scan[1] if seat_scan else _wide_circ(seat_level_y, 0.020),
+        # Hip girth: maximum in [50 %, 57 %] of stature (greater-trochanter zone).
+        # ISO 7250-1: maximum horizontal girth around the hips and buttocks.
+        "hip_girth": hip_girth_scan[1] if hip_girth_scan else _wide_circ(hip_girth_level_y, 0.020),
         "thigh_girth": _average_values([thigh_girth_left, thigh_girth_right]),
         "knee_girth": _average_values([knee_girth_left, knee_girth_right]),
         "calf_girth": _average_values([calf_girth_left, calf_girth_right]),
@@ -794,8 +986,12 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
         "bust_point_left": _landmark_to_list(_average_points([left_axilla_front, waist_front])),
         "bust_point_right": _landmark_to_list(_average_points([right_axilla_front, waist_front])),
         "waist_level": round(float(waist_level_y), 5),
+        "trouser_waist_level": round(float(trouser_waist_level_y), 5),
+        "seat_level": round(float(seat_level_y), 5),
         "hip_level": round(float(hip_level_y), 5),
+        "hip_girth_level": round(float(hip_girth_level_y), 5),
         "crotch": _landmark_to_list(crotch_point),
+        "inseam_level": round(float(crotch_point[1]) if crotch_point is not None else ground_y + actual_height_m * 0.46, 5),
         "lateral_malleolus_left": _landmark_to_list(left_ankle),
         "lateral_malleolus_right": _landmark_to_list(right_ankle),
     }
@@ -817,8 +1013,12 @@ def compute_measurements(person_rig: Dict, target_height_cm: Optional[float] = N
         "landmarks": landmarks,
         "metadata": {
             "waist_level_y": round(float(waist_level_y), 5),
+            "trouser_waist_level_y": round(float(trouser_waist_level_y), 5),
+            "seat_level_y": round(float(seat_level_y), 5),
             "hip_level_y": round(float(hip_level_y), 5),
+            "hip_girth_level_y": round(float(hip_girth_level_y), 5),
             "bust_level_y": round(float(bust_level_y), 5),
+            "inseam_level_y": round(float(crotch_point[1]) if crotch_point is not None else ground_y + actual_height_m * 0.46, 5),
         },
         "schema": schema,
     }

@@ -13,7 +13,8 @@ export default function ViewerPanel({
   jointRotationsByPerson,
   showJoints,
   showMeasurementLines,
-  language
+  language,
+  measurementsByPerson
 }) {
   const mountRef = useRef(null)
   const sceneRef = useRef(null)
@@ -718,7 +719,184 @@ export default function ViewerPanel({
     })
   }, [showJoints])
 
-  // Measurement visualization lines (shoulder arc + chest circumference)
+  // ── Helper: build a girth ring tube from cross-section vertices at a given Y ──
+  // Mirrors the backend's radial-binning + CatmullRomCurve3 approach.
+  // When spineInfo is provided the ring lies in the plane perpendicular to the
+  // spine axis (hip→shoulder) rather than the world-horizontal plane, so it
+  // looks correct even on bent or leaning bodies.
+  // Returns a THREE.Mesh or null on failure.
+  const buildGirthRing = useCallback((meshData, targetY, color, xBounds = null, initialTolerance = 0.015, armExclusionCenters = [], spineInfo = null, armRadius = 0.12) => {
+    try {
+      // ── Determine ring plane ──
+      // Default: world-horizontal (normal = [0,1,0])
+      let nx = 0, ny = 1, nz = 0   // plane normal (unit vector)
+      let cx = 0, cy = targetY, cz = 0  // ring centre point (on spine at targetY)
+
+      if (spineInfo) {
+        const { hipCenter3D, spineDir } = spineInfo
+        const [snx, sny, snz] = spineDir
+        // Only tilt when spine has meaningful Y component (avoid divide-by-zero)
+        if (Math.abs(sny) > 0.2) {
+          nx = snx; ny = sny; nz = snz
+          // spineDir is normalized → spine at targetY: t = (targetY - hipY) / sny
+          const [hx, hy, hz] = hipCenter3D
+          const t = (targetY - hy) / sny
+          cx = hx + t * snx
+          cy = targetY
+          cz = hz + t * snz
+        }
+      }
+
+      let tolerance = initialTolerance
+      let nearbyVerts = []
+      for (let attempt = 0; attempt < 6 && nearbyVerts.length < 20; attempt++) {
+        nearbyVerts = []
+        for (let i = 0; i < meshData.vertices.length; i++) {
+          const v = meshData.vertices[i]
+          const inX = xBounds ? (v[0] >= xBounds[0] && v[0] <= xBounds[1]) : true
+          // Signed distance from vertex to ring plane (perpendicular to spine)
+          const planeDist = Math.abs(nx*(v[0]-cx) + ny*(v[1]-cy) + nz*(v[2]-cz))
+          if (planeDist <= tolerance && inX) {
+            nearbyVerts.push({ x: v[0], z: v[2] })
+          }
+        }
+        tolerance *= 1.5
+      }
+
+      if (nearbyVerts.length < 12) return null
+
+      // ── Per-arm exclusion (mirrors backend _torso_girth arm_exclusion_centers) ──
+      // Removes vertices within 0.12 m of each interpolated arm-bone center in XZ.
+      if (armExclusionCenters.length > 0) {
+        const ARM_RADIUS_SQ = armRadius * armRadius
+        nearbyVerts = nearbyVerts.filter(p => {
+          for (const center of armExclusionCenters) {
+            const dx = p.x - center[0], dz = p.z - center[2]
+            if (dx * dx + dz * dz <= ARM_RADIUS_SQ) return false
+          }
+          return true
+        })
+        if (nearbyVerts.length < 8) return null
+      }
+
+      // Centroid of the XZ cross-section (for radial binning origin)
+      let centX = 0, centZ = 0
+      nearbyVerts.forEach(p => { centX += p.x; centZ += p.z })
+      centX /= nearbyVerts.length
+      centZ /= nearbyVerts.length
+
+      // Radial binning – mirrors backend convex-hull approach (keeps outermost per angular bin)
+      const numBins = 72
+      const binSize = (2 * Math.PI) / numBins
+      const bins = new Array(numBins).fill(null)
+
+      nearbyVerts.forEach(p => {
+        const dx = p.x - centX
+        const dz = p.z - centZ
+        const angle = Math.atan2(dz, dx) + Math.PI // [0, 2π]
+        const binIdx = Math.min(Math.floor(angle / binSize), numBins - 1)
+        const dist = Math.sqrt(dx * dx + dz * dz)
+        if (bins[binIdx] === null || dist > bins[binIdx].dist) {
+          bins[binIdx] = { x: p.x, z: p.z, dist }
+        }
+      })
+
+      // ── Outlier rejection: remove arm/hand spikes ──
+      // The body trunk has a consistent radial profile; arms/hands are thin
+      // appendages that appear as angular bins with anomalously large distances.
+      // Filter any bin whose max-distance is more than 2σ above the mean.
+      const filledBins = bins.filter(b => b !== null)
+      if (filledBins.length >= 6) {
+        const meanDist = filledBins.reduce((s, b) => s + b.dist, 0) / filledBins.length
+        const variance  = filledBins.reduce((s, b) => s + (b.dist - meanDist) ** 2, 0) / filledBins.length
+        const stdDist   = Math.sqrt(variance)
+        const maxAllowed = meanDist + 2.0 * stdDist
+        for (let i = 0; i < numBins; i++) {
+          if (bins[i] && bins[i].dist > maxAllowed) bins[i] = null
+        }
+      }
+
+      const ringPoints = []
+      for (let i = 0; i < numBins; i++) {
+        if (bins[i] !== null) {
+          const rx = bins[i].x
+          const rz = bins[i].z
+          // For a tilted ring plane (normal = [nx,ny,nz], centre = [cx,cy,cz]):
+          //   nx*(rx-cx) + ny*(ry-cy) + nz*(rz-cz) = 0
+          //   → ry = cy - (nx*(rx-cx) + nz*(rz-cz)) / ny
+          // When ny≈1 (no tilt) this reduces to ry = cy = targetY.
+          const ry = Math.abs(ny) > 1e-6
+            ? cy - (nx * (rx - cx) + nz * (rz - cz)) / ny
+            : targetY
+          ringPoints.push(new THREE.Vector3(rx, ry, rz))
+        }
+      }
+
+      if (ringPoints.length < 8) return null
+
+      const ringCurve = new THREE.CatmullRomCurve3(ringPoints, true, 'centripetal', 0.5)
+      const ringTubeGeo = new THREE.TubeGeometry(ringCurve, 96, 0.005, 8, true)
+      const ringTubeMat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.92 })
+      return new THREE.Mesh(ringTubeGeo, ringTubeMat)
+    } catch (err) {
+      console.warn('[Viewer] buildGirthRing failed at Y=', targetY, err)
+      return null
+    }
+  }, [])
+
+  // ── Helper: estimate waist Y from vertices (mirrors backend absolute-height anchor) ──
+  // Uses absolute stature proportion, not hip-relative, to match backend exactly.
+  const estimateWaistLevelY = useCallback((meshData, hipY, shoulderY, xLo, xHi) => {
+    try {
+      // Derive actual mesh height (ground → crown) from all vertices.
+      let groundY = Infinity, topY = -Infinity
+      for (let i = 0; i < meshData.vertices.length; i++) {
+        const y = meshData.vertices[i][1]
+        if (y < groundY) groundY = y
+        if (y > topY)    topY    = y
+      }
+      const actualHeight = topY - groundY
+      // "Just above the navel" zone — mirrors updated backend:
+      //   60 % ≈ navel level  (floor; below this is the lower belly)
+      //   68 % ≈ lower rib    (ceiling; well below underbust at ~73–74 %)
+      const scanStart = groundY + 0.60 * actualHeight
+      const scanEnd   = groundY + 0.68 * actualHeight
+      const numSteps = 20
+      let minApproxCirc = Infinity
+      let minY = null
+
+      for (let step = 0; step < numSteps; step++) {
+        const scanY = scanStart + step * (scanEnd - scanStart) / (numSteps - 1)
+        const sliceVerts = []
+        for (let i = 0; i < meshData.vertices.length; i++) {
+          const v = meshData.vertices[i]
+          if (Math.abs(v[1] - scanY) <= 0.02 && v[0] >= xLo && v[0] <= xHi) {
+            sliceVerts.push(v)
+          }
+        }
+        if (sliceVerts.length < 8) continue
+
+        const xVals = sliceVerts.map(v => v[0])
+        const zVals = sliceVerts.map(v => v[2])
+        const xRange = Math.max(...xVals) - Math.min(...xVals)
+        const zRange = Math.max(...zVals) - Math.min(...zVals)
+        // Ramanujan ellipse circumference approximation
+        const a = Math.max(xRange, zRange) / 2
+        const b = Math.min(xRange, zRange) / 2
+        const approxCirc = Math.PI * (3 * (a + b) - Math.sqrt((3 * a + b) * (a + 3 * b)))
+
+        if (approxCirc < minApproxCirc) {
+          minApproxCirc = approxCirc
+          minY = scanY
+        }
+      }
+      return minY
+    } catch {
+      return null
+    }
+  }, [])
+
+  // Measurement visualization lines (shoulder arc + girth rings)
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene) return
@@ -753,296 +931,471 @@ export default function ViewerPanel({
 
     let leftAcromionIdx = findJoint('left_acromion')
     let rightAcromionIdx = findJoint('right_acromion')
-    const neckIdx = findJoint('neck')
 
     // Fallback to left_shoulder / right_shoulder if acromion not found
     if (leftAcromionIdx < 0) leftAcromionIdx = findJoint('left_shoulder')
     if (rightAcromionIdx < 0) rightAcromionIdx = findJoint('right_shoulder')
 
-    // ── 1) Shoulder Width (Surface Distance) ──
-    // Orange curve across the back surface from left acromion → right acromion
-    if (leftAcromionIdx >= 0 && rightAcromionIdx >= 0) {
-      const lp = skel.joint_positions[leftAcromionIdx]
-      const rp = skel.joint_positions[rightAcromionIdx]
-
-      const leftVec = new THREE.Vector3(lp[0], lp[1], lp[2])
-      const rightVec = new THREE.Vector3(rp[0], rp[1], rp[2])
-
-      const shoulderLevelY = (lp[1] + rp[1]) / 2
-
-      // First pass: collect the shoulder-level slice to compute its own centroid Z.
-      // Using the whole-mesh centroid (old approach) drifts the threshold toward the
-      // front of the body and lets front-torso vertices leak into the "back" filter.
-      let tolerance = 0.02
-      let sliceVerts = []
-      for (let attempt = 0; attempt < 4 && sliceVerts.length < 10; attempt++) {
-        sliceVerts = []
-        for (let i = 0; i < meshData.vertices.length; i++) {
-          const v = meshData.vertices[i]
-          if (Math.abs(v[1] - shoulderLevelY) <= tolerance) sliceVerts.push(v)
-        }
-        tolerance *= 1.5
-      }
-
-      // Centroid Z of the shoulder slice (front+back average = body center at this height)
-      let centroidZ = 0
-      sliceVerts.forEach(v => { centroidZ += v[2] })
-      centroidZ /= Math.max(1, sliceVerts.length)
-
-      // Second pass: strictly posterior half — Z < centroidZ, no +0.05 offset.
-      // The +0.05 offset was the main cause of the path cutting through the interior.
-      let nearbyVerts = sliceVerts
-        .filter(v => v[2] < centroidZ)
-        .map(v => ({ x: v[0], z: v[2] }))
-
-      if (nearbyVerts.length < 5) {
-        // Minimal fallback tolerance, still on the back side
-        nearbyVerts = sliceVerts
-          .filter(v => v[2] < centroidZ + 0.01)
-          .map(v => ({ x: v[0], z: v[2] }))
-      }
-
-      if (nearbyVerts.length > 5) {
-        // Z outlier rejection: remove vertices beyond 2.5σ behind the mean.
-        // Absolute min-Z per bin would pick any mesh artifact sitting far behind
-        // the body, creating a Z spike that inflates the visual arc by 20-50 cm.
-        let zSum = 0
-        nearbyVerts.forEach(v => { zSum += v.z })
-        const zMean = zSum / nearbyVerts.length
-        let zSqSum = 0
-        nearbyVerts.forEach(v => { zSqSum += (v.z - zMean) ** 2 })
-        const zStd = Math.sqrt(zSqSum / nearbyVerts.length) + 1e-6
-        const zClip = zMean - 2.5 * zStd
-        nearbyVerts = nearbyVerts.filter(v => v.z >= zClip)
-
-        // X-bin the back-half vertices; use robust median-of-bottom-30% per bin.
-        const minX = Math.min(lp[0], rp[0])
-        const maxX = Math.max(lp[0], rp[0])
-        const numBins = 15;
-        const binSize = (maxX - minX) / numBins;
-
-        // Group vertices into X-axis bins
-        const bins = new Array(numBins).fill(null).map(() => []);
-        for (const v of nearbyVerts) {
-          if (v.x >= minX && v.x <= maxX) {
-            let binIdx = Math.floor((v.x - minX) / binSize);
-            if (binIdx >= numBins) binIdx = numBins - 1;
-            bins[binIdx].push(v);
-          }
-        }
-
-        const curvePts = [leftVec];
-
-        // For each bin: sort by Z ascending, take bottom 30% (most posterior),
-        // then use the median of that cluster — robust against local outliers.
-        for (let i = 0; i < numBins; i++) {
-          if (bins[i].length > 0) {
-            bins[i].sort((a, b) => a.z - b.z)  // ascending: most posterior first
-            const nPosterior = Math.max(1, Math.floor(bins[i].length * 0.30))
-            const cluster = bins[i].slice(0, nPosterior)
-            // Median Z of the cluster
-            const midIdx = Math.floor(cluster.length / 2)
-            const medianVert = cluster[midIdx]
-            curvePts.push(new THREE.Vector3(medianVert.x, shoulderLevelY, medianVert.z));
-          }
-        }
-
-        curvePts.push(rightVec);
-
-        // Crucial: Sort strictly by X to ensure continuous flow
-        curvePts.sort((a, b) => a.x - b.x);
-
-        if (curvePts.length >= 3) {
-          // Use CatmullRomCurve3 for a smooth spline through the skin points
-          const backCurve = new THREE.CatmullRomCurve3(curvePts, false, 'centripetal', 0.5)
-          const tubeGeo = new THREE.TubeGeometry(backCurve, 48, 0.005, 8, false)
-          const tubeMat = new THREE.MeshBasicMaterial({ color: 0xff0000 })
-          const tube = new THREE.Mesh(tubeGeo, tubeMat)
-          measurementGroup.add(tube)
-        } else {
-          // Fallback to straight line
-          const fallbackCurve = new THREE.LineCurve3(leftVec, rightVec)
-          measurementGroup.add(new THREE.Mesh(
-            new THREE.TubeGeometry(fallbackCurve, 8, 0.005, 8, false),
-            new THREE.MeshBasicMaterial({ color: 0xff0000 })
-          ))
-        }
-      } else {
-        // Fallback to straight line
-        const fallbackCurve = new THREE.LineCurve3(leftVec, rightVec)
-        measurementGroup.add(new THREE.Mesh(
-          new THREE.TubeGeometry(fallbackCurve, 8, 0.004, 8, false),
-          new THREE.MeshBasicMaterial({ color: 0xff0000 })
-        ))
-      }
-
-      // Landmark spheres at the keys points
-      const landmarkColor = 0xffcc00
-      const sphereRadius = 0.012;
-      [leftVec, rightVec].forEach(pos => {
-        const sphere = new THREE.Mesh(
-          new THREE.SphereGeometry(sphereRadius, 12, 12),
-          new THREE.MeshBasicMaterial({ color: landmarkColor })
-        )
-        sphere.position.copy(pos)
-        measurementGroup.add(sphere)
-      })
-    }
-
-    // ── 2) Chest / Bust Circumference Ring ──
-    // Green ring at bust level (22% below shoulder center, same as backend)
     const leftShoulderIdx = leftAcromionIdx >= 0 ? leftAcromionIdx : findJoint('left_shoulder')
     const rightShoulderIdx = rightAcromionIdx >= 0 ? rightAcromionIdx : findJoint('right_shoulder')
     const leftHipIdx = findJoint('left_hip')
     const rightHipIdx = findJoint('right_hip')
+
+    // Torso geometry references
+    let shoulderCenterY = null, hipCenterY = null, torsoSpan = null
+    let torsoXLo = null, torsoXHi = null
+
+    let spineInfo = null   // { hipCenter3D, spineDir } for spine-aligned rings
 
     if (leftShoulderIdx >= 0 && rightShoulderIdx >= 0 && leftHipIdx >= 0 && rightHipIdx >= 0) {
       const ls = skel.joint_positions[leftShoulderIdx]
       const rs = skel.joint_positions[rightShoulderIdx]
       const lh = skel.joint_positions[leftHipIdx]
       const rh = skel.joint_positions[rightHipIdx]
+      shoulderCenterY = (ls[1] + rs[1]) / 2
+      hipCenterY = (lh[1] + rh[1]) / 2
+      torsoSpan = shoulderCenterY - hipCenterY
 
-      const shoulderCenterY = (ls[1] + rs[1]) / 2
-      const hipCenterY = (lh[1] + rh[1]) / 2
-      const torsoSpan = shoulderCenterY - hipCenterY
-      // Match backend chest_girth_level_y = hip + 0.74 * torsoSpan (nipple line)
-      const bustLevelY = hipCenterY + 0.74 * torsoSpan
-
-      // Torso X-bounds to exclude arm vertices (match backend logic)
+      // Torso X-bounds to exclude arm vertices (same as backend: acromions ± 5%)
       const torsoXMin = Math.min(ls[0], rs[0])
       const torsoXMax = Math.max(ls[0], rs[0])
       const torsoXPad = (torsoXMax - torsoXMin) * 0.05
-      const xLo = torsoXMin - torsoXPad
-      const xHi = torsoXMax + torsoXPad
+      torsoXLo = torsoXMin - torsoXPad
+      torsoXHi = torsoXMax + torsoXPad
 
-      // Extract cross-section vertices near bust level with adaptive tolerance
-      let tolerance = 0.015
-      let nearbyVerts = []
-      for (let attempt = 0; attempt < 5 && nearbyVerts.length < 20; attempt++) {
-        nearbyVerts = []
-        for (let i = 0; i < meshData.vertices.length; i++) {
-          const v = meshData.vertices[i]
-          if (Math.abs(v[1] - bustLevelY) <= tolerance && v[0] >= xLo && v[0] <= xHi) {
-            nearbyVerts.push({ x: v[0], z: v[2] })
-          }
-        }
-        tolerance *= 1.5
-      }
-
-      if (nearbyVerts.length >= 12) {
-        // Compute centroid
-        let cx = 0, cz = 0
-        nearbyVerts.forEach(p => { cx += p.x; cz += p.z })
-        cx /= nearbyVerts.length
-        cz /= nearbyVerts.length
-
-        // Radial binning: divide 360° into bins, keep farthest point per bin
-        const numBins = 72
-        const binSize = (2 * Math.PI) / numBins
-        const bins = new Array(numBins).fill(null)
-
-        nearbyVerts.forEach(p => {
-          const dx = p.x - cx
-          const dz = p.z - cz
-          let angle = Math.atan2(dz, dx) + Math.PI // [0, 2π]
-          const binIdx = Math.min(Math.floor(angle / binSize), numBins - 1)
-          const dist = Math.sqrt(dx * dx + dz * dz)
-
-          if (bins[binIdx] === null || dist > bins[binIdx].dist) {
-            bins[binIdx] = { x: p.x, z: p.z, dist }
-          }
-        })
-
-        // Collect ring points from bins
-        const ringPoints = []
-        for (let i = 0; i < numBins; i++) {
-          if (bins[i] !== null) {
-            ringPoints.push(new THREE.Vector3(bins[i].x, bustLevelY, bins[i].z))
-          }
-        }
-
-        if (ringPoints.length >= 8) {
-          const ringCurve = new THREE.CatmullRomCurve3(ringPoints, true, 'centripetal', 0.5)
-          const ringTubeGeo = new THREE.TubeGeometry(ringCurve, 96, 0.004, 8, true)
-          const ringTubeMat = new THREE.MeshBasicMaterial({ color: 0x00ff88, transparent: true, opacity: 0.9 })
-          const ringMesh = new THREE.Mesh(ringTubeGeo, ringTubeMat)
-          measurementGroup.add(ringMesh)
+      // ── Spine direction (hip centre → shoulder centre, normalized) ──
+      // Used by buildGirthRing to orient all rings perpendicular to the spine
+      // so they look correct even when the person is bent or leaning.
+      const hipCenter3D    = [(lh[0]+rh[0])/2, hipCenterY,    (lh[2]+rh[2])/2]
+      const shoulderCenter = [(ls[0]+rs[0])/2, shoulderCenterY, (ls[2]+rs[2])/2]
+      const sdx = shoulderCenter[0] - hipCenter3D[0]
+      const sdy = shoulderCenter[1] - hipCenter3D[1]
+      const sdz = shoulderCenter[2] - hipCenter3D[2]
+      const sdLen = Math.sqrt(sdx*sdx + sdy*sdy + sdz*sdz)
+      if (sdLen > 1e-6) {
+        spineInfo = {
+          hipCenter3D,
+          spineDir: [sdx/sdLen, sdy/sdLen, sdz/sdLen]
         }
       }
     }
 
-    // ── 3) Shoulder Girth Horizontal Ring ──
-    // Purple ring at shoulder level
-    if (leftShoulderIdx >= 0 && rightShoulderIdx >= 0) {
-      const ls = skel.joint_positions[leftShoulderIdx]
-      const rs = skel.joint_positions[rightShoulderIdx]
+    // ── 1) Shoulder Width (Surface Distance) ──
+    // Red/orange curve across the back surface from left acromion → right acromion
+    try {
+      if (leftAcromionIdx >= 0 && rightAcromionIdx >= 0) {
+        const lp = skel.joint_positions[leftAcromionIdx]
+        const rp = skel.joint_positions[rightAcromionIdx]
 
-      const shoulderLevelY = (ls[1] + rs[1]) / 2
+        const leftVec = new THREE.Vector3(lp[0], lp[1], lp[2])
+        const rightVec = new THREE.Vector3(rp[0], rp[1], rp[2])
+        const shoulderLevelY = (lp[1] + rp[1]) / 2
 
-      // Torso X-bounds to exclude arm vertices (match backend logic)
-      const torsoXMin = Math.min(ls[0], rs[0])
-      const torsoXMax = Math.max(ls[0], rs[0])
-      const torsoXPad = (torsoXMax - torsoXMin) * 0.05
-      const xLo = torsoXMin - torsoXPad
-      const xHi = torsoXMax + torsoXPad
-
-      // Extract cross-section vertices near shoulder level with adaptive tolerance
-      let tolerance = 0.015
-      let nearbyVerts = []
-      for (let attempt = 0; attempt < 5 && nearbyVerts.length < 20; attempt++) {
-        nearbyVerts = []
-        for (let i = 0; i < meshData.vertices.length; i++) {
-          const v = meshData.vertices[i]
-          if (Math.abs(v[1] - shoulderLevelY) <= tolerance && v[0] >= xLo && v[0] <= xHi) {
-            nearbyVerts.push({ x: v[0], z: v[2] })
+        let tolerance = 0.02
+        let sliceVerts = []
+        for (let attempt = 0; attempt < 4 && sliceVerts.length < 10; attempt++) {
+          sliceVerts = []
+          for (let i = 0; i < meshData.vertices.length; i++) {
+            const v = meshData.vertices[i]
+            if (Math.abs(v[1] - shoulderLevelY) <= tolerance) sliceVerts.push(v)
           }
+          tolerance *= 1.5
         }
-        tolerance *= 1.5
-      }
 
-      if (nearbyVerts.length >= 12) {
-        // Compute centroid
-        let cx = 0, cz = 0
-        nearbyVerts.forEach(p => { cx += p.x; cz += p.z })
-        cx /= nearbyVerts.length
-        cz /= nearbyVerts.length
+        let centroidZ = 0
+        sliceVerts.forEach(v => { centroidZ += v[2] })
+        centroidZ /= Math.max(1, sliceVerts.length)
 
-        // Radial binning: divide 360° into bins, keep farthest point per bin
-        const numBins = 72
-        const binSize = (2 * Math.PI) / numBins
-        const bins = new Array(numBins).fill(null)
+        let nearbyVerts = sliceVerts
+          .filter(v => v[2] < centroidZ)
+          .map(v => ({ x: v[0], z: v[2] }))
 
-        nearbyVerts.forEach(p => {
-          const dx = p.x - cx
-          const dz = p.z - cz
-          let angle = Math.atan2(dz, dx) + Math.PI // [0, 2π]
-          const binIdx = Math.min(Math.floor(angle / binSize), numBins - 1)
-          const dist = Math.sqrt(dx * dx + dz * dz)
+        if (nearbyVerts.length < 5) {
+          nearbyVerts = sliceVerts
+            .filter(v => v[2] < centroidZ + 0.01)
+            .map(v => ({ x: v[0], z: v[2] }))
+        }
 
-          if (bins[binIdx] === null || dist > bins[binIdx].dist) {
-            bins[binIdx] = { x: p.x, z: p.z, dist }
+        if (nearbyVerts.length > 5) {
+          let zSum = 0
+          nearbyVerts.forEach(v => { zSum += v.z })
+          const zMean = zSum / nearbyVerts.length
+          let zSqSum = 0
+          nearbyVerts.forEach(v => { zSqSum += (v.z - zMean) ** 2 })
+          const zStd = Math.sqrt(zSqSum / nearbyVerts.length) + 1e-6
+          const zClip = zMean - 2.5 * zStd
+          nearbyVerts = nearbyVerts.filter(v => v.z >= zClip)
+
+          const minX = Math.min(lp[0], rp[0])
+          const maxX = Math.max(lp[0], rp[0])
+          const numBins = 15
+          const binSize = (maxX - minX) / numBins
+          const bins = new Array(numBins).fill(null).map(() => [])
+          for (const v of nearbyVerts) {
+            if (v.x >= minX && v.x <= maxX) {
+              let binIdx = Math.floor((v.x - minX) / binSize)
+              if (binIdx >= numBins) binIdx = numBins - 1
+              bins[binIdx].push(v)
+            }
           }
+
+          const curvePts = [leftVec]
+          for (let i = 0; i < numBins; i++) {
+            if (bins[i].length > 0) {
+              bins[i].sort((a, b) => a.z - b.z)
+              const nPosterior = Math.max(1, Math.floor(bins[i].length * 0.30))
+              const cluster = bins[i].slice(0, nPosterior)
+              const midIdx = Math.floor(cluster.length / 2)
+              const medianVert = cluster[midIdx]
+              curvePts.push(new THREE.Vector3(medianVert.x, shoulderLevelY, medianVert.z))
+            }
+          }
+          curvePts.push(rightVec)
+          curvePts.sort((a, b) => a.x - b.x)
+
+          if (curvePts.length >= 3) {
+            const backCurve = new THREE.CatmullRomCurve3(curvePts, false, 'centripetal', 0.5)
+            const tubeGeo = new THREE.TubeGeometry(backCurve, 48, 0.005, 8, false)
+            measurementGroup.add(new THREE.Mesh(tubeGeo, new THREE.MeshBasicMaterial({ color: 0xff0000 })))
+          } else {
+            measurementGroup.add(new THREE.Mesh(
+              new THREE.TubeGeometry(new THREE.LineCurve3(leftVec, rightVec), 8, 0.005, 8, false),
+              new THREE.MeshBasicMaterial({ color: 0xff0000 })
+            ))
+          }
+        } else {
+          measurementGroup.add(new THREE.Mesh(
+            new THREE.TubeGeometry(new THREE.LineCurve3(leftVec, rightVec), 8, 0.005, 8, false),
+            new THREE.MeshBasicMaterial({ color: 0xff0000 })
+          ))
+        }
+
+        // Landmark spheres at acromion points
+        ;[leftVec, rightVec].forEach(pos => {
+          const sphere = new THREE.Mesh(
+            new THREE.SphereGeometry(0.012, 12, 12),
+            new THREE.MeshBasicMaterial({ color: 0xffcc00 })
+          )
+          sphere.position.copy(pos)
+          measurementGroup.add(sphere)
         })
-
-        // Collect ring points from bins
-        const ringPoints = []
-        for (let i = 0; i < numBins; i++) {
-          if (bins[i] !== null) {
-            ringPoints.push(new THREE.Vector3(bins[i].x, shoulderLevelY, bins[i].z))
-          }
-        }
-
-        if (ringPoints.length >= 8) {
-          const ringCurve = new THREE.CatmullRomCurve3(ringPoints, true, 'centripetal', 0.5)
-          const ringTubeGeo = new THREE.TubeGeometry(ringCurve, 96, 0.004, 8, true)
-          const ringTubeMat = new THREE.MeshBasicMaterial({ color: 0xaa22ff, transparent: true, opacity: 0.9 })
-          const ringMesh = new THREE.Mesh(ringTubeGeo, ringTubeMat)
-          measurementGroup.add(ringMesh)
-        }
       }
+    } catch (err) {
+      console.warn('[Viewer] Section 1 (shoulder arc) failed:', err)
     }
 
-    // ── Position the measurement group the same as the person's helpers ──
+    // ── 2) Chest / Bust Circumference Ring ──
+    // Green ring at bust/nipple line – matches backend chest_girth_level_y = hip + 0.74 * torsoSpan
+    try {
+      if (shoulderCenterY !== null) {
+        const bustLevelY = hipCenterY + 0.74 * torsoSpan
+        const ring = buildGirthRing(meshData, bustLevelY, 0x00ff88, [torsoXLo, torsoXHi], 0.015, [], spineInfo)
+        if (ring) measurementGroup.add(ring)
+      }
+    } catch (err) {
+      console.warn('[Viewer] Section 2 (chest ring) failed:', err)
+    }
+
+    // ── 3) Waist Girth Ring ──
+    // Cyan ring at narrowest torso level – mirrors backend _scan_min_circumference
+    try {
+      if (shoulderCenterY !== null) {
+        const mData = measurementsByPerson?.[selectedPerson]
+        // Prefer exact waist_level_y from measurements (same value backend used)
+        let waistLevelY = mData?.metadata?.waist_level_y ?? mData?.landmarks?.waist_level ?? null
+
+        // Safety check: waist must be below the shoulder level.  If the backend
+        // returned a value in the armpit/underbust region (above shoulder), discard
+        // it and fall back to the frontend estimate.
+        if (waistLevelY !== null && shoulderCenterY !== null && waistLevelY >= shoulderCenterY) {
+          console.warn('[Viewer] Discarding backend waist_level_y', waistLevelY, '≥ shoulderCenterY', shoulderCenterY)
+          waistLevelY = null
+        }
+
+        // If not available yet, estimate from vertex scan (mirrors backend logic)
+        if (waistLevelY == null) {
+          waistLevelY = estimateWaistLevelY(meshData, hipCenterY, shoulderCenterY, torsoXLo, torsoXHi)
+        }
+
+        if (waistLevelY != null) {
+          // ── Compute per-arm exclusion centers at waistLevelY ──
+          // Uses full arm chain (shoulder→elbow→wrist + extrapolation) so that
+          // arm exclusion works at all waist scan levels, including those below
+          // the elbow where shoulder→elbow interpolation alone returns null.
+          const _waistSegCenter = (a, b, y) => {
+            if (!a || !b) return null
+            const dy = b[1] - a[1]
+            if (Math.abs(dy) < 1e-6) return null
+            const t = (y - a[1]) / dy
+            if (t < 0.0 || t > 1.0) return null
+            return [a[0] + t * (b[0] - a[0]), y, a[2] + t * (b[2] - a[2])]
+          }
+          const _waistArmCenterAtY = (shoulder, elbow, wrist, y) => {
+            // 1. shoulder→elbow
+            let c = _waistSegCenter(shoulder, elbow, y)
+            if (c) return c
+            // 2. elbow→wrist
+            c = _waistSegCenter(elbow, wrist, y)
+            if (c) return c
+            // 3. wrist positional fallback
+            if (wrist && Math.abs(wrist[1] - y) < 0.15) return [wrist[0], y, wrist[2]]
+            // 4. Extrapolate shoulder→elbow beyond elbow (t up to 2.0)
+            if (shoulder && elbow) {
+              const dy = elbow[1] - shoulder[1]
+              if (Math.abs(dy) > 1e-6) {
+                const t = (y - shoulder[1]) / dy
+                if (t > 1.0 && t <= 2.0)
+                  return [shoulder[0] + t * (elbow[0] - shoulder[0]), y, shoulder[2] + t * (elbow[2] - shoulder[2])]
+              }
+            }
+            return null
+          }
+
+          const leftElbowIdx  = findJoint('left_elbow')
+          const rightElbowIdx = findJoint('right_elbow')
+          const leftWristIdx3  = findJoint('left_wrist')
+          const rightWristIdx3 = findJoint('right_wrist')
+          const lsPos = leftShoulderIdx  >= 0 ? skel.joint_positions[leftShoulderIdx]  : null
+          const rsPos = rightShoulderIdx >= 0 ? skel.joint_positions[rightShoulderIdx] : null
+          const lePos = leftElbowIdx  >= 0 ? skel.joint_positions[leftElbowIdx]  : null
+          const rePos = rightElbowIdx >= 0 ? skel.joint_positions[rightElbowIdx] : null
+          const lwPos = leftWristIdx3  >= 0 ? skel.joint_positions[leftWristIdx3]  : null
+          const rwPos = rightWristIdx3 >= 0 ? skel.joint_positions[rightWristIdx3] : null
+
+          const waistArmCenters = []
+          const lc = _waistArmCenterAtY(lsPos, lePos, lwPos, waistLevelY)
+          const rc = _waistArmCenterAtY(rsPos, rePos, rwPos, waistLevelY)
+          if (lc) waistArmCenters.push(lc)
+          if (rc) waistArmCenters.push(rc)
+
+          const ring = buildGirthRing(meshData, waistLevelY, 0x00ccff, [torsoXLo, torsoXHi], 0.015, waistArmCenters, spineInfo)
+          if (ring) measurementGroup.add(ring)
+        }
+      }
+    } catch (err) {
+      console.warn('[Viewer] Section 3 (waist ring) failed:', err)
+    }
+
+    // ── 4) Hip Girth Ring ──
+    // Orange ring at the greater-trochanter level (ISO 7250-1 maximum girth).
+    // Backend scans [50 %, 57 %] of stature for the maximum girth and returns
+    // the exact Y in metadata.hip_girth_level_y.  Fallback: 53 % of stature
+    // (centre of the greater-trochanter zone for an average adult).
+    try {
+      if (leftHipIdx >= 0 && rightHipIdx >= 0) {
+        // Prefer the exact Y found by the backend maximum-girth scan.
+        // Derive mesh height for proportional fallback.
+        let hGroundY = Infinity, hTopY = -Infinity
+        for (let i = 0; i < meshData.vertices.length; i++) {
+          const vy = meshData.vertices[i][1]
+          if (vy < hGroundY) hGroundY = vy
+          if (vy > hTopY)   hTopY   = vy
+        }
+        const hMeshH = hTopY - hGroundY
+
+        const mDataH = measurementsByPerson?.[selectedPerson]
+        const hipGirthLevelY = mDataH?.metadata?.hip_girth_level_y
+          ?? mDataH?.landmarks?.hip_girth_level
+          ?? (hGroundY + 0.53 * hMeshH)
+
+        // Interpolate arm centre along a single bone segment a→b at height y
+        const _segCenter = (a, b, y) => {
+          if (!a || !b) return null
+          const dy = b[1] - a[1]
+          if (Math.abs(dy) < 1e-6) return null
+          const t = (y - a[1]) / dy
+          if (t < 0.0 || t > 1.0) return null
+          return [a[0] + t * (b[0] - a[0]), y, a[2] + t * (b[2] - a[2])]
+        }
+
+        // Walk full arm chain: shoulder→elbow→wrist, then wrist-position fallback.
+        // Also extrapolates shoulder→elbow direction beyond the elbow (up to 2× segment
+        // length) so that hip-level arm centers are found even when the wrist joint
+        // doesn't exist in the MHR70 skeleton and the hip is below the elbow.
+        const _fullArmCenterAtY = (shoulder, elbow, wrist, y) => {
+          let c = _segCenter(shoulder, elbow, y)
+          if (c) return c
+          c = _segCenter(elbow, wrist, y)
+          if (c) return c
+          if (wrist && Math.abs(wrist[1] - y) < 0.15) return [wrist[0], y, wrist[2]]
+          // Extrapolate shoulder→elbow direction beyond elbow (t up to 2.0)
+          if (shoulder && elbow) {
+            const dy = elbow[1] - shoulder[1]
+            if (Math.abs(dy) > 1e-6) {
+              const t = (y - shoulder[1]) / dy
+              if (t > 1.0 && t <= 2.0) {
+                return [shoulder[0] + t * (elbow[0] - shoulder[0]), y, shoulder[2] + t * (elbow[2] - shoulder[2])]
+              }
+            }
+          }
+          return null
+        }
+
+        const leftElbowIdx2  = findJoint('left_elbow')
+        const rightElbowIdx2 = findJoint('right_elbow')
+        const leftWristIdx   = findJoint('left_wrist')
+        const rightWristIdx  = findJoint('right_wrist')
+        const lsH = leftShoulderIdx  >= 0 ? skel.joint_positions[leftShoulderIdx]  : null
+        const rsH = rightShoulderIdx >= 0 ? skel.joint_positions[rightShoulderIdx] : null
+        const leH = leftElbowIdx2  >= 0 ? skel.joint_positions[leftElbowIdx2]  : null
+        const reH = rightElbowIdx2 >= 0 ? skel.joint_positions[rightElbowIdx2] : null
+        const lwH = leftWristIdx   >= 0 ? skel.joint_positions[leftWristIdx]   : null
+        const rwH = rightWristIdx  >= 0 ? skel.joint_positions[rightWristIdx]  : null
+
+        const hipArmCenters = []
+        const lhc = _fullArmCenterAtY(lsH, leH, lwH, hipGirthLevelY)
+        const rhc = _fullArmCenterAtY(rsH, reH, rwH, hipGirthLevelY)
+        if (lhc) hipArmCenters.push(lhc)
+        if (rhc) hipArmCenters.push(rhc)
+
+        // No X-bounds: hips can be wider than shoulder breadth.
+        // Arm exclusion (radius 0.15 m) handles the arm vertices.
+        const ring = buildGirthRing(meshData, hipGirthLevelY, 0xff8800, null, 0.020, hipArmCenters, spineInfo, 0.15)
+        if (ring) measurementGroup.add(ring)
+      }
+    } catch (err) {
+      console.warn('[Viewer] Section 4 (hip ring) failed:', err)
+    }
+
+    // ── 5) Trouser Waist Girth Ring ──
+    // Gold ring.  Backend scans [60 %, 63 %] of stature for minimum girth
+    // (same algorithm as waist_girth) and returns the exact Y in metadata.
+    // Front-end fallback: midpoint of the same scan range (61.5 % of stature).
+    try {
+      if (leftHipIdx >= 0 && rightHipIdx >= 0) {
+        // Mesh height for proportional fallback
+        let twGroundY = Infinity, twTopY = -Infinity
+        for (let i = 0; i < meshData.vertices.length; i++) {
+          const vy = meshData.vertices[i][1]
+          if (vy < twGroundY) twGroundY = vy
+          if (vy > twTopY)    twTopY    = vy
+        }
+        const twMeshH = twTopY - twGroundY
+
+        // Prefer exact Y from backend (result of the 60–63 % minimum scan).
+        // Fallback to scan-range midpoint (61.5 %) before measurements are fetched.
+        const mDataTW = measurementsByPerson?.[selectedPerson]
+        const trouserWaistY = mDataTW?.metadata?.trouser_waist_level_y
+          ?? (twGroundY + 0.615 * twMeshH)
+
+        // Full arm-chain exclusion (mirrors backend _full_arm_center_at_y).
+        const leIdxTW = findJoint('left_elbow'),  reIdxTW = findJoint('right_elbow')
+        const lwIdxTW = findJoint('left_wrist'),  rwIdxTW = findJoint('right_wrist')
+        const _segTW = (a, b, y) => {
+          if (!a || !b) return null
+          const dy = b[1] - a[1]; if (Math.abs(dy) < 1e-6) return null
+          const t = (y - a[1]) / dy; if (t < 0 || t > 1) return null
+          return [a[0]+t*(b[0]-a[0]), y, a[2]+t*(b[2]-a[2])]
+        }
+        const _armTW = (sh, el, wr, y) => {
+          let c = _segTW(sh, el, y); if (c) return c
+          c = _segTW(el, wr, y);     if (c) return c
+          if (wr && Math.abs(wr[1]-y) < 0.15) return [wr[0], y, wr[2]]
+          if (sh && el) {
+            const dy = el[1]-sh[1]; if (Math.abs(dy) > 1e-6) {
+              const t = (y-sh[1])/dy
+              if (t > 1 && t <= 2) return [sh[0]+t*(el[0]-sh[0]), y, sh[2]+t*(el[2]-sh[2])]
+            }
+          }
+          return null
+        }
+        const lshTW = leftShoulderIdx  >= 0 ? skel.joint_positions[leftShoulderIdx]  : null
+        const rshTW = rightShoulderIdx >= 0 ? skel.joint_positions[rightShoulderIdx] : null
+        const leTW  = leIdxTW >= 0 ? skel.joint_positions[leIdxTW] : null
+        const reTW  = reIdxTW >= 0 ? skel.joint_positions[reIdxTW] : null
+        const lwTW  = lwIdxTW >= 0 ? skel.joint_positions[lwIdxTW] : null
+        const rwTW  = rwIdxTW >= 0 ? skel.joint_positions[rwIdxTW] : null
+
+        const twArms = []
+        const lcTW = _armTW(lshTW, leTW, lwTW, trouserWaistY)
+        const rcTW = _armTW(rshTW, reTW, rwTW, trouserWaistY)
+        if (lcTW) twArms.push(lcTW)
+        if (rcTW) twArms.push(rcTW)
+
+        // X-bounds from hip joints + 0.30 m margin (pelvis can exceed shoulder breadth).
+        const lh5 = skel.joint_positions[leftHipIdx]
+        const rh5 = skel.joint_positions[rightHipIdx]
+        const twXBounds = [Math.min(lh5[0],rh5[0])-0.30, Math.max(lh5[0],rh5[0])+0.30]
+        const ring = buildGirthRing(meshData, trouserWaistY, 0xffcc00, twXBounds, 0.015, twArms, spineInfo, 0.15)
+        if (ring) measurementGroup.add(ring)
+      }
+    } catch (err) {
+      console.warn('[Viewer] Section 5 (trouser waist ring) failed:', err)
+    }
+
+    // ── 6) Seat Girth Ring ──
+    // Magenta ring.  Backend scans [55 %, 57 %] of stature for minimum girth
+    // (same algorithm as waist_girth) and returns the exact Y in metadata.
+    // Front-end fallback: midpoint of the same scan range (56 % of stature).
+    try {
+      if (leftHipIdx >= 0 && rightHipIdx >= 0) {
+        let sGroundY = Infinity, sTopY = -Infinity
+        for (let i = 0; i < meshData.vertices.length; i++) {
+          const vy = meshData.vertices[i][1]
+          if (vy < sGroundY) sGroundY = vy
+          if (vy > sTopY)    sTopY    = vy
+        }
+        const sMeshH = sTopY - sGroundY
+
+        const mDataS = measurementsByPerson?.[selectedPerson]
+        const seatY = mDataS?.metadata?.seat_level_y
+          ?? (sGroundY + 0.56 * sMeshH)
+
+        const leIdxS = findJoint('left_elbow'),  reIdxS = findJoint('right_elbow')
+        const lwIdxS = findJoint('left_wrist'),  rwIdxS = findJoint('right_wrist')
+        const _segS = (a, b, y) => {
+          if (!a || !b) return null
+          const dy = b[1]-a[1]; if (Math.abs(dy) < 1e-6) return null
+          const t = (y-a[1])/dy; if (t < 0 || t > 1) return null
+          return [a[0]+t*(b[0]-a[0]), y, a[2]+t*(b[2]-a[2])]
+        }
+        const _armS = (sh, el, wr, y) => {
+          let c = _segS(sh, el, y); if (c) return c
+          c = _segS(el, wr, y);     if (c) return c
+          if (wr && Math.abs(wr[1]-y) < 0.15) return [wr[0], y, wr[2]]
+          if (sh && el) {
+            const dy = el[1]-sh[1]; if (Math.abs(dy) > 1e-6) {
+              const t = (y-sh[1])/dy
+              if (t > 1 && t <= 2) return [sh[0]+t*(el[0]-sh[0]), y, sh[2]+t*(el[2]-sh[2])]
+            }
+          }
+          return null
+        }
+        const lshS = leftShoulderIdx  >= 0 ? skel.joint_positions[leftShoulderIdx]  : null
+        const rshS = rightShoulderIdx >= 0 ? skel.joint_positions[rightShoulderIdx] : null
+        const leS  = leIdxS >= 0 ? skel.joint_positions[leIdxS] : null
+        const reS  = reIdxS >= 0 ? skel.joint_positions[reIdxS] : null
+        const lwS  = lwIdxS >= 0 ? skel.joint_positions[lwIdxS] : null
+        const rwS  = rwIdxS >= 0 ? skel.joint_positions[rwIdxS] : null
+
+        const seatArms = []
+        const lcS = _armS(lshS, leS, lwS, seatY)
+        const rcS = _armS(rshS, reS, rwS, seatY)
+        if (lcS) seatArms.push(lcS)
+        if (rcS) seatArms.push(rcS)
+
+        const lh6 = skel.joint_positions[leftHipIdx]
+        const rh6 = skel.joint_positions[rightHipIdx]
+        const seatXBounds = [Math.min(lh6[0],rh6[0])-0.30, Math.max(lh6[0],rh6[0])+0.30]
+        const ring = buildGirthRing(meshData, seatY, 0xff44bb, seatXBounds, 0.020, seatArms, spineInfo, 0.15)
+        if (ring) measurementGroup.add(ring)
+      }
+    } catch (err) {
+      console.warn('[Viewer] Section 6 (seat ring) failed:', err)
+    }
+
+    // ── 7) Shoulder Girth Horizontal Ring ──
+    // Purple ring at shoulder / acromion level
+    try {
+      if (shoulderCenterY !== null) {
+        const ring = buildGirthRing(meshData, shoulderCenterY, 0xaa22ff, [torsoXLo, torsoXHi], 0.015, [], spineInfo)
+        if (ring) measurementGroup.add(ring)
+      }
+    } catch (err) {
+      console.warn('[Viewer] Section 7 (shoulder ring) failed:', err)
+    }
+
+    // ── Position the measurement group to match the person's mesh ──
     const personData = personsRef.current[selectedPerson]
     if (personData && personData.mesh) {
       measurementGroup.position.copy(personData.mesh.position)
@@ -1050,7 +1403,7 @@ export default function ViewerPanel({
 
     scene.add(measurementGroup)
     measurementGroupRef.current = measurementGroup
-  }, [showMeasurementLines, allRigData, selectedPerson])
+  }, [showMeasurementLines, allRigData, selectedPerson, measurementsByPerson, buildGirthRing, estimateWaistLevelY])
 
   return (
     <div className="viewer-container">

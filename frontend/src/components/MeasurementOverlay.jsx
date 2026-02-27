@@ -18,6 +18,8 @@ const MEASUREMENT_GROUPS = [
       'chest_girth',
       'underbust_girth',
       'waist_girth',
+      'trouser_waist_girth',
+      'seat_girth',
       'hip_girth',
       'thigh_girth',
       'knee_girth',

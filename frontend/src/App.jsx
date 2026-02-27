@@ -528,6 +528,7 @@ function App() {
                 showJoints={showJoints}
                 showMeasurementLines={showMeasurementLines}
                 language={language}
+                measurementsByPerson={measurementsByPerson}
               />
 
               {rigData && (
